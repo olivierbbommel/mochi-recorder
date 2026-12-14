@@ -38,6 +38,10 @@ final class RecordingSession {
 
     private let recorder: CallRecorder
     private let live: LiveCaptions
+    /// Names from the call window, when he turned that on and allowed Screen Recording.
+    private let windowNames: WindowNamesWatcher?
+    /// The live board, when he turned it on (Settings). Nil: nothing about it runs or is sent.
+    let board: LiveBoardController?
     private var timer: Timer?
     private var startedAt = Date()
     private var accumulated: Double = 0
@@ -52,12 +56,25 @@ final class RecordingSession {
     var onEnded: (() -> Void)?
     var onCallEndedPrompt: (() -> Void)?
 
-    init(call: Call, folder: URL, app: CallApp?) {
+    /// `knownVoices`: the people Mochi remembers, so the other side's live lines get their names.
+    init(call: Call, folder: URL, app: CallApp?, knownVoices: [Voice] = []) {
         self.call = call
         recorder = CallRecorder(folder: folder, app: app)
-        live = LiveCaptions()
+        live = LiveCaptions(knownVoices: knownVoices, removeEcho: AppModel.echoRemovalOn)
+        board = LiveBoardController.enabled ? LiveBoardController(callID: call.id, folder: folder) : nil
+        windowNames = WindowNamesWatcher.enabled && WindowNamesWatcher.allowed
+            ? WindowNamesWatcher(folder: folder, invitees: AppModel.shared.invitees(call.id)) : nil
         live.onSegment = { [weak self] segment in
             Task { @MainActor in self?.segments.append(segment) }
+        }
+        // A voice recognised later names its earlier lines too.
+        live.onNames = { [weak self] names in
+            Task { @MainActor in
+                guard let self else { return }
+                for i in self.segments.indices {
+                    if let id = self.segments[i].speakerID, let name = names[id] { self.segments[i].name = name }
+                }
+            }
         }
         recorder.onSamples = { [live] side, samples, time in
             live.append(samples, speaker: side == .mic ? .me : .them, time: time)
@@ -104,6 +121,8 @@ final class RecordingSession {
     func stop() async -> (CallRecorder.Result, [Segment]) {
         timer?.invalidate()
         timer = nil
+        windowNames?.stop()
+        board?.stop()
         let recorder = self.recorder
         let result = await withCheckedContinuation { (done: CheckedContinuation<CallRecorder.Result, Never>) in
             DispatchQueue.global(qos: .userInitiated).async { done.resume(returning: recorder.stop()) }
@@ -131,11 +150,22 @@ final class RecordingSession {
         savedSeconds = max(savedSeconds, both)
         health = evaluate(snap)
         if tick % 8 == 0 { checkCallEnd(snap) }   // every 2 s
+        // Every 5 s the board sees whether an update is due (about once a minute).
+        if tick % 20 == 0, let board {
+            let id = call.id
+            board.tick(segments: segments, title: call.title, paused: paused) { AppModel.shared.boardContext(id) }
+        }
+        // Every 3 s, a look at the call window while the other side talks.
+        // Timed on the mic track, like the transcript.
+        if tick % 12 == 0, !paused { windowNames?.offer(app: callApp, time: snap.mic.secondsWritten,
+                                                                   themTalking: themLevel > 0.25, meTalking: micLevel > 0.25) }
     }
 
     /// The rules from the design (SPEC section 15): a real mic never delivers digital zeros, so 5 s
     /// of them is a fault; the call side gets 45 s because muted rooms and listening are common;
     /// audio that stops reaching the disk for 5 s is a failure.
+    static let notHearingCall = "Not hearing the call"
+
     private func evaluate(_ snap: CaptureSnapshot) -> RecordingHealth {
         let now = Date()
         if savedSeconds > lastSaved + 0.01 { lastSaved = savedSeconds; lastGrowth = now }
@@ -153,9 +183,9 @@ final class RecordingSession {
         guard let app = snap.callApp else {
             return now.timeIntervalSince(noCallAppSince) > 20 ? .attention("No call app yet, recording your mic") : .healthy
         }
-        if snap.them.sinceLastBuffer == nil, now.timeIntervalSince(noCallAppSince) > 15 { return .attention("Not hearing the call") }
+        if snap.them.sinceLastBuffer == nil, now.timeIntervalSince(noCallAppSince) > 15 { return .attention(Self.notHearingCall) }
         if let since = themSilentSince, now.timeIntervalSince(since) > 45, app.usesAudioNow() == true {
-            return .attention("Not hearing the call")
+            return .attention(Self.notHearingCall)
         }
         return .healthy
     }

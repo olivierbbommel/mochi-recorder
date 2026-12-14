@@ -1,6 +1,6 @@
 import Foundation
 
-/// A project tag (Work, Personal, or any you add). Calls and tasks store its id.
+/// A project tag (Northwind, Studio, Personal, or any he adds). Calls and tasks store its id.
 public struct Project: Codable, Hashable, Identifiable, Sendable {
     public var id: String
     public var name: String
@@ -25,10 +25,14 @@ public struct Project: Codable, Hashable, Identifiable, Sendable {
         colors.first { c in !projects.contains { $0.color == c } } ?? "blue"
     }
 
-    public static let defaults = [
-        Project(id: "work", name: "Work", color: "orange"),
-        Project(id: "personal", name: "Personal", color: "green"),
-    ]
+    /// The projects a fresh Mochi starts with: the owner's on his, Work and Personal on anyone else's.
+    public static var defaults: [Project] {
+        MochiServer.isLegacyOwner ? [Project(id: "northwind", name: "Northwind", color: "teal"),
+                                 Project(id: "studio", name: "Studio", color: "orange"),
+                                 Project(id: "personal", name: "Personal", color: "green")]
+            : [Project(id: "work", name: "Work", color: "blue"),
+               Project(id: "personal", name: "Personal", color: "green")]
+    }
 
     public static let colors = ["red", "orange", "yellow", "green", "mint", "teal", "cyan", "blue", "indigo", "purple", "pink", "brown", "gray"]
 
@@ -54,9 +58,10 @@ public struct Segment: Codable, Hashable, Sendable, Identifiable {
     /// ISO code the engine heard ("en", "nl"), never shown.
     public var language: String?
     /// Which voice on the other side said it ("s1", "s2", in order of first words), when the
-    /// after-call pass told the voices apart. Nil on Me lines, live lines and older calls.
+    /// after-call pass told the voices apart. Nil on a call's Me lines, live lines and older calls.
+    /// In an in-person recording the owner's own voice keeps it after being named "Me".
     public var speakerID: String?
-    /// That voice's name ("Lena") once you named it or Mochi recognised it. Kept on the line so
+    /// That voice's name ("Lena") once the owner named it or Mochi recognised it. Kept on the line so
     /// the name travels with the transcript to the other devices and to Claude.
     public var name: String?
 
@@ -91,12 +96,12 @@ public struct Call: Codable, Hashable, Sendable, Identifiable {
     public var projectID: String?
     public var eventID: String?
     public var status: CallStatus
-    /// The other side's name ("Dana"), nil shows "Them".
+    /// The other side's name ("Pap"), nil shows "Them".
     public var themName: String?
     /// The call app's audio was never captured.
     public var micOnly: Bool
     public var failure: String?
-    /// The Mac that recorded it ("Sam's Mac mini"). The audio lives only there.
+    /// The Mac that recorded it ("the owner's Mac mini"). The audio lives only there.
     public var device: String?
     /// Last change to anything that syncs (title, project, notes, transcript, summary).
     public var updatedAt: Date?
@@ -230,8 +235,10 @@ public struct TaskItem: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
-/// The written summary of a call, in Spark's shape: a one-line overview, key points grouped by
-/// topic (a title, a one-line lead, bullets), and action items grouped by person.
+/// The written summary of a call, in the shape of Google Meet's Gemini notes: a one-line overview,
+/// topics (a title, a one-line lead, bullets), decisions (agreed, or needing more discussion), next
+/// steps with an owner each, and details per topic whose sentences point back into the transcript.
+/// Summaries written before 2026-11-17 have only the overview, topics and action items.
 public struct Summary: Codable, Hashable, Sendable {
     public struct Topic: Codable, Hashable, Sendable {
         public var title: String
@@ -253,27 +260,88 @@ public struct Summary: Codable, Hashable, Sendable {
         }
     }
 
+    public struct Decision: Codable, Hashable, Sendable {
+        public var title: String
+        public var detail: String
+        /// False: "Needs further discussion".
+        public var agreed: Bool
+        public init(title: String, detail: String, agreed: Bool) {
+            self.title = title
+            self.detail = detail
+            self.agreed = agreed
+        }
+    }
+
+    /// "[Kay] Send wall dimensions: send the office wall size to Memo."
+    public struct NextStep: Codable, Hashable, Sendable {
+        public var owner: String
+        public var title: String
+        public var detail: String
+        public var done: Bool
+        public init(owner: String, title: String, detail: String, done: Bool = false) {
+            self.owner = owner
+            self.title = title
+            self.detail = detail
+            self.done = done
+        }
+        enum CodingKeys: String, CodingKey { case owner, title, detail, done }
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            owner = try c.decodeIfPresent(String.self, forKey: .owner) ?? ""
+            title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+            detail = try c.decodeIfPresent(String.self, forKey: .detail) ?? ""
+            done = try c.decodeIfPresent(Bool.self, forKey: .done) ?? false
+        }
+    }
+
+    /// One topic of the Details: its sentences, each with the second in the call it comes from.
+    public struct DetailTopic: Codable, Hashable, Sendable {
+        public struct Line: Codable, Hashable, Sendable {
+            public var text: String
+            /// Seconds from the start of the recording; nil when Claude gave no time.
+            public var at: Double?
+            public init(text: String, at: Double?) {
+                self.text = text
+                self.at = at
+            }
+        }
+        public var title: String
+        public var lines: [Line]
+        public init(title: String, lines: [Line]) {
+            self.title = title
+            self.lines = lines
+        }
+    }
+
     /// The one-line overview.
     public var text: String
     public var topics: [Topic]
     public var actionItems: [Owner]
     public var provider: String
     public var writtenAt: Date
-    /// Tasks Mochi suggests for you, waiting for your review. Nil on summaries written before
+    /// Tasks Mochi suggests for the owner, waiting for his review. Nil on summaries written before
     /// suggestions existed (those show the old Action Items with + buttons).
     public var suggestions: [TaskSuggestion]?
+    /// Nil on summaries written before the Gemini-style notes.
+    public var decisions: [Decision]?
+    public var nextSteps: [NextStep]?
+    public var details: [DetailTopic]?
 
     public init(text: String, topics: [Topic], actionItems: [Owner], provider: String, writtenAt: Date = Date(),
-                suggestions: [TaskSuggestion]? = nil) {
+                suggestions: [TaskSuggestion]? = nil, decisions: [Decision]? = nil, nextSteps: [NextStep]? = nil,
+                details: [DetailTopic]? = nil) {
         self.text = text
         self.topics = topics
         self.actionItems = actionItems
         self.provider = provider
         self.writtenAt = writtenAt
         self.suggestions = suggestions
+        self.decisions = decisions
+        self.nextSteps = nextSteps
+        self.details = details
     }
 
-    enum CodingKeys: String, CodingKey { case text, topics, actionItems, provider, writtenAt, suggestions }
+    enum CodingKeys: String, CodingKey { case text, topics, actionItems, provider, writtenAt, suggestions, decisions, nextSteps, details }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -284,27 +352,154 @@ public struct Summary: Codable, Hashable, Sendable {
         writtenAt = try c.decode(Date.self, forKey: .writtenAt)
         // One unreadable suggestion must not cost the whole summary.
         suggestions = try? c.decodeIfPresent([TaskSuggestion].self, forKey: .suggestions)
+        decisions = try? c.decodeIfPresent([Decision].self, forKey: .decisions)
+        nextSteps = try? c.decodeIfPresent([NextStep].self, forKey: .nextSteps)
+        details = try? c.decodeIfPresent([DetailTopic].self, forKey: .details)
+        // Older summaries called him "Olli".
+        self = withNamesFixed()
     }
 
-    /// The names you go by in action items: "Me" and the name set in Settings.
-    public static var ownNames: Set<String> { ["Me", OwnerName.name] }
+    /// The names the owner goes by in owners and action items (MochiServer).
+    public static var ownNames: Set<String> { MochiServer.ownerNames }
+
+    /// The owner is "Oli": speech recognition and models like to write "Olli" or "Ollie".
+    /// Only on a Mochi whose owner is Oli: someone else's may well know an Olli.
+    public static func fixName(_ text: String, owner: String = MochiServer.ownerShortName) -> String {
+        guard owner == "Oli", text.contains("Oll") else { return text }
+        return text.replacingOccurrences(of: #"\bOll(?:ie|i|y)\b"#, with: "Oli", options: .regularExpression)
+    }
+
+    /// Every text with the owner's name spelled right.
+    public func withNamesFixed(owner: String = MochiServer.ownerShortName) -> Summary {
+        let f = { (t: String) in Summary.fixName(t, owner: owner) }
+        var s = self
+        s.text = f(text)
+        s.topics = topics.map { Topic(title: f($0.title), lead: f($0.lead), points: $0.points.map(f)) }
+        s.actionItems = actionItems.map { Owner(name: f($0.name), items: $0.items.map(f)) }
+        s.decisions = decisions?.map { Decision(title: f($0.title), detail: f($0.detail), agreed: $0.agreed) }
+        s.nextSteps = nextSteps?.map { NextStep(owner: f($0.owner), title: f($0.title), detail: f($0.detail), done: $0.done) }
+        s.details = details?.map { DetailTopic(title: f($0.title), lines: $0.lines.map { .init(text: f($0.text), at: $0.at) }) }
+        return s
+    }
 
     public var pendingSuggestions: [TaskSuggestion] { (suggestions ?? []).filter(\.isPending) }
 
-    /// The same layout as Markdown, for Copy Summary.
-    public var markdown: String {
-        var out = [text, "", "### Key Points"]
-        for t in topics {
-            out += ["", "#### \(t.title)", "", t.lead, ""]
-            out += t.points.map { "* \($0)" }
+    /// Next steps; for older summaries, their action items in the same shape.
+    public var steps: [NextStep] {
+        if let nextSteps { return nextSteps }
+        return actionItems.flatMap { o in o.items.map { NextStep(owner: o.name, title: "", detail: $0) } }
+    }
+
+    /// Notes that came back broken and should be written again: no overview, nothing to show, or
+    /// the model's own JSON leaking into the text (a 70-minute call on 2026-12-09 came back with an
+    /// empty overview and one topic whose lead ended in "','points':[]}").
+    public var looksBroken: Bool {
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        if topics.isEmpty && (details ?? []).isEmpty { return true }
+        var texts = [text]
+        texts += topics.flatMap { [$0.title, $0.lead] + $0.points }
+        texts += (details ?? []).flatMap { [$0.title] + $0.lines.map(\.text) }
+        texts += (decisions ?? []).flatMap { [$0.title, $0.detail] }
+        texts += (nextSteps ?? []).flatMap { [$0.owner, $0.title, $0.detail] }
+        return texts.contains(where: Summary.hasLeakedJSON)
+    }
+
+    /// The schema's own syntax in the text: a quoted key like `'points':[` or an empty `[]}`.
+    /// Never found in written notes.
+    public static func hasLeakedJSON(_ text: String) -> Bool {
+        text.range(of: #"['"][a-z_]+['"]\s*:\s*[\[{'"]|\[\]\s*\}"#, options: .regularExpression) != nil
+    }
+
+    /// Whether this summary has the Full notes parts (decisions and details).
+    public var hasFullNotes: Bool { details != nil || decisions != nil }
+
+    /// Action items grouped by owner, from next steps, for older readers of the summary (the iPhone
+    /// app before this change and the Claude connector).
+    public static func actionItems(from steps: [NextStep]) -> [Owner] {
+        var out: [Owner] = []
+        for step in steps {
+            let line = NextStep.line(step)
+            if let i = out.firstIndex(where: { $0.name == step.owner }) { out[i].items.append(line) }
+            else { out.append(Owner(name: step.owner, items: [line])) }
         }
-        if !actionItems.isEmpty {
-            out += ["", "### Action Items"]
-            for o in actionItems {
-                out += ["", "#### \(o.name)", ""]
-                out += o.items.map { "* \($0)" }
+        return out
+    }
+
+    // MARK: Markdown, for Copy and Save as Markdown
+
+    /// "Quick notes": the overview, topics with bullets, next steps.
+    public func quickMarkdown(call: Call? = nil) -> String {
+        var out = header(call)
+        out += [text]
+        for t in topics {
+            out += ["", "**\(t.title)**"]
+            out += t.points.map { "- \($0)" }
+        }
+        out += stepsMarkdown()
+        return Summary.finish(out)
+    }
+
+    /// "Full notes": summary, decisions, next steps, details with times.
+    public func fullMarkdown(call: Call? = nil) -> String {
+        var out = header(call)
+        out += ["## Summary", "", text]
+        for t in topics where !t.lead.isEmpty {
+            out += ["", "**\(t.title)**  ", t.lead]
+        }
+        if let decisions, !decisions.isEmpty {
+            out += ["", "## Decisions"]
+            for (label, agreed) in [("Agreed", true), ("Needs further discussion", false)] {
+                let group = decisions.filter { $0.agreed == agreed }
+                guard !group.isEmpty else { continue }
+                out += ["", "**\(label)**", ""]
+                out += group.map { "- **\($0.title)**: \($0.detail)" }
             }
         }
-        return out.joined(separator: "\n")
+        out += stepsMarkdown(heading: "## Next steps")
+        if let details, !details.isEmpty {
+            out += ["", "## Details"]
+            for d in details {
+                let body = d.lines.map { line in
+                    line.at.map { "\(line.text) (\(TranscriptText.stamp($0)))" } ?? line.text
+                }.joined(separator: " ")
+                out += ["", "**\(d.title)**: \(body)"]
+            }
+        } else if !topics.isEmpty {
+            out += ["", "## Details"]
+            for t in topics {
+                out += ["", "**\(t.title)**"]
+                out += t.points.map { "- \($0)" }
+            }
+        }
+        return Summary.finish(out)
+    }
+
+    /// The Quick notes Markdown; kept for older callers.
+    public var markdown: String { quickMarkdown() }
+
+    private func header(_ call: Call?) -> [String] {
+        guard let call else { return [] }
+        return ["# \(call.title)", "", TranscriptText.header(call), ""]
+    }
+
+    private func stepsMarkdown(heading: String = "**Next steps**") -> [String] {
+        let steps = self.steps
+        guard !steps.isEmpty else { return [] }
+        return ["", heading, ""] + steps.map { "- [\($0.done ? "x" : " ")] [\($0.owner)] \(NextStep.line($0))" }
+    }
+
+    private static func finish(_ lines: [String]) -> String {
+        lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
+    }
+}
+
+extension Summary.NextStep {
+    /// "Send wall dimensions: send the office wall size to Memo." (or just the one that is set).
+    public static func line(_ step: Summary.NextStep) -> String {
+        let title = step.title.trimmingCharacters(in: .whitespaces)
+        let detail = step.detail.trimmingCharacters(in: .whitespaces)
+        if title.isEmpty { return detail }
+        if detail.isEmpty { return title }
+        return "\(title): \(detail)"
     }
 }

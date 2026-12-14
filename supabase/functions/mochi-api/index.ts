@@ -5,6 +5,15 @@
 //   {action: "pull", since}                               projects and tasks changed since `since`
 //   Projects and tasks only win when newer; a project may carry a one-line note.
 //   {action: "latest"}                                    the newest release and a 15 minute download link
+//     Only for builds before the public GitHub feed (Updater.feed); release.sh still fills it.
+//   {action: "keys"}                                      the keys that come with the account (Claude key,
+//                                                         connector key), so signing in sets a new Mac up
+//   {action: "save_key", name, value}                     keeps the Claude key with the account
+//   In-person audio hand-off (iPhone -> the Mac that tells voices apart), private bucket "handoff":
+//   {action: "audio_upload", id}                          a signed upload link for that recording's audio
+//   {action: "audio_waiting"}                             ids waiting for the Mac (older than 7 days are deleted)
+//   {action: "audio_download", id}                        a 15 minute download link
+//   {action: "audio_done", id}                            deletes it: the audio only passes through
 import { createClient } from "npm:@supabase/supabase-js@2.45.4";
 
 const db = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
@@ -22,10 +31,18 @@ async function allowed(req: Request): Promise<boolean> {
   return !error && !!owner && data.user?.email?.toLowerCase() === owner;
 }
 
+async function latestRelease(): Promise<Response> {
+  const { data: file, error } = await db.storage.from("releases").download("mochi/latest.json");
+  if (error || !file) return json({ release: null });
+  const release = JSON.parse(await file.text());
+  const { data: signed } = await db.storage.from("releases").createSignedUrl(release.path, 900);
+  return json({ release: { ...release, url: signed?.signedUrl } });
+}
+
 Deno.serve(async (req) => {
   if (req.method !== "POST") return json({ error: "POST only" }, 405);
+  const body = await req.json().catch(() => ({}));
   if (!(await allowed(req))) return json({ error: "unauthorized" }, 401);
-  const body = await req.json();
 
   if (body.action === "push") {
     if (body.projects?.length) {
@@ -93,12 +110,62 @@ Deno.serve(async (req) => {
     return json({ tasks: tasks.data, projects: projects.data, meetings: meetings.data, events: events.data, at });
   }
 
-  if (body.action === "latest") {
-    const { data: file, error } = await db.storage.from("releases").download("mochi/latest.json");
-    if (error || !file) return json({ release: null });
-    const release = JSON.parse(await file.text());
-    const { data: signed } = await db.storage.from("releases").createSignedUrl(release.path, 900);
-    return json({ release: { ...release, url: signed?.signedUrl } });
+  if (body.action === "keys") {
+    const { data, error } = await db.from("account_keys").select("name, value");
+    if (error) return json({ error: error.message }, 500);
+    const keys: Record<string, string> = Object.fromEntries((data ?? []).map((r) => [r.name, r.value]));
+    const mcp = Deno.env.get("MOCHI_MCP_TOKEN");
+    if (mcp) keys.MOCHI_MCP_TOKEN = mcp;
+    return json({ keys });
+  }
+
+  if (body.action === "save_key") {
+    const name = String(body.name ?? "");
+    const value = String(body.value ?? "").trim();
+    if (name !== "ANTHROPIC_API_KEY" || !value.startsWith("sk-ant-") || value.length > 400) {
+      return json({ error: "bad key" }, 400);
+    }
+    const { error } = await db.from("account_keys").upsert({ name, value, updated_at: new Date().toISOString() });
+    if (error) return json({ error: error.message }, 500);
+    return json({ ok: true });
+  }
+
+  if (body.action === "latest") return await latestRelease();
+
+  if (typeof body.action === "string" && body.action.startsWith("audio_")) {
+    const bucket = db.storage.from("handoff");
+    const id = String(body.id ?? "");
+    // Call ids look like 2026-11-17_154557: nothing else gets near a path.
+    if (body.action !== "audio_waiting" && !/^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}$/.test(id)) {
+      return json({ error: "bad id" }, 400);
+    }
+    const path = `audio/${id}.m4a`;
+    if (body.action === "audio_upload") {
+      await db.storage.createBucket("handoff", { public: false }).catch(() => {});
+      await bucket.remove([path]);   // a resend replaces the old copy
+      const { data, error } = await bucket.createSignedUploadUrl(path);
+      if (error) return json({ error: error.message }, 500);
+      return json({ url: data.signedUrl, token: data.token, path });
+    }
+    if (body.action === "audio_waiting") {
+      const { data, error } = await bucket.list("audio", { limit: 100 });
+      if (error) return json({ ids: [] });
+      const week = Date.now() - 7 * 86_400_000;
+      const stale = (data ?? []).filter((f) => f.created_at && Date.parse(f.created_at) < week).map((f) => `audio/${f.name}`);
+      if (stale.length) await bucket.remove(stale);
+      const ids = (data ?? []).filter((f) => !stale.includes(`audio/${f.name}`) && f.name.endsWith(".m4a"))
+        .map((f) => f.name.replace(/\.m4a$/, ""));
+      return json({ ids });
+    }
+    if (body.action === "audio_download") {
+      const { data, error } = await bucket.createSignedUrl(path, 900);
+      if (error) return json({ error: error.message }, 404);
+      return json({ url: data.signedUrl });
+    }
+    if (body.action === "audio_done") {
+      await bucket.remove([path]);
+      return json({ ok: true });
+    }
   }
 
   return json({ error: "unknown action" }, 400);

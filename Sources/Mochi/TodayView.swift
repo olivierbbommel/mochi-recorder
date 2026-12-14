@@ -36,6 +36,7 @@ struct IdleToday: View {
                         DetectedCallCard(app: app)
                     }
                     if let error = model.startError { Banner(text: error) }
+                    if model.calls.isEmpty { TipView(.firstRecording) }
                     let waiting = model.pendingSuggestions.count
                     if waiting > 0 { ReviewNudge(count: waiting) }
                     if let free = model.storage.freeSpace(), free < 2_000_000_000 {
@@ -141,7 +142,16 @@ struct LiveView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
-                        if case .attention(let why) = session.health { Banner(text: why) }
+                        if case .attention(let why) = session.health {
+                            // The usual cause on a new Mac: System Audio Recording was not allowed.
+                            if why == RecordingSession.notHearingCall {
+                                Banner(text: "\(why). Check that Mochi is allowed under System Audio Recording.", actionTitle: "Open Settings") {
+                                    CapturePermission.openSettings("Privacy_AudioCapture")
+                                }
+                            } else {
+                                Banner(text: why)
+                            }
+                        }
                         if case .broken(let why) = session.health {
                             Banner(text: "\(why). What was recorded so far is saved.", actionTitle: "Stop") { model.stopRecording() }
                         }

@@ -29,10 +29,6 @@
 			</array>
 		</dict>
 	</array>
-	<key>MochiSupabaseURL</key>
-	<string>$(MOCHI_SUPABASE_URL)</string>
-	<key>MochiSupabaseKey</key>
-	<string>$(MOCHI_SUPABASE_KEY)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>

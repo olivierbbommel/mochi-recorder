@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "Mochi",
-    platforms: [.macOS("27.0"), .iOS("27.0")],
+    platforms: [.macOS("26.0"), .iOS("26.0")],
     products: [
         // Shared with the iPhone app (ios/project.yml).
         .library(name: "MochiKit", targets: ["MochiKit"]),
@@ -30,5 +30,7 @@ let package = Package(
         .executableTarget(name: "mochi-transcribe", dependencies: ["MochiTranscribe", "MochiKit", .product(name: "FluidAudio", package: "FluidAudio")],
                           path: "Sources/mochi-transcribe", swiftSettings: [.swiftLanguageMode(.v5)]),
         .testTarget(name: "MochiKitTests", dependencies: ["MochiKit"], path: "Tests/MochiKitTests"),
+        .testTarget(name: "MochiCaptureTests", dependencies: ["MochiCapture"], path: "Tests/MochiCaptureTests",
+                    swiftSettings: [.swiftLanguageMode(.v5)]),
     ]
 )

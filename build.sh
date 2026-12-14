@@ -4,16 +4,14 @@
 #   ./build.sh            -> build/Mochi.app
 #   ./build.sh --install  -> also copies it to /Applications/Mochi.app (replaces old Mochi)
 #
-# Settings come from mochi.env (copy mochi.env.example) or the environment. The signature must
-# stay the same across rebuilds: macOS ties the microphone and system audio permissions to it.
+# The signature must stay the same across rebuilds: macOS ties the microphone and system audio
+# permissions to it. Releases are signed with Developer ID (release.sh sets MOCHI_SIGN_IDENTITY)
+# so anyone can open them; local builds default to the Apple Development identity.
 set -euo pipefail
 cd "$(dirname "$0")"
-[ -f mochi.env ] && { set -a; . ./mochi.env; set +a; }
 
-IDENTITY=${MOCHI_SIGN_IDENTITY:--}
+IDENTITY=${MOCHI_SIGN_IDENTITY:-"-"}
 BUNDLE_ID=${MOCHI_BUNDLE_ID:-com.example.mochi}
-SUPABASE_URL=${MOCHI_SUPABASE_URL:-}
-SUPABASE_KEY=${MOCHI_SUPABASE_KEY:-}
 VERSION=2.0.0
 BUILD=$(git rev-list --count HEAD 2>/dev/null || echo 1)
 COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo dev)
@@ -36,16 +34,24 @@ cp "$BIN/Mochi" "$APP/Contents/MacOS/Mochi"
 # SwiftPM resource bundles (FluidAudio) sit next to the binary.
 for b in "$BIN"/*.bundle; do [ -e "$b" ] && cp -R "$b" "$APP/Contents/Resources/"; done
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
-sed -e "s|__BUNDLE_ID__|$BUNDLE_ID|" -e "s|__SUPABASE_URL__|$SUPABASE_URL|" -e "s|__SUPABASE_KEY__|$SUPABASE_KEY|" \
+sed -e "s|<string>com.example.mochi</string>|<string>$BUNDLE_ID</string>|" \
     -e "s|__VERSION__|$VERSION|" -e "s|__BUILD__|$BUILD|" -e "s|__COMMIT__|$COMMIT|" \
     Resources/Info.plist > "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
+# What Settings > Set Up Mochi Sync puts on a new owner's Supabase project (ServerSetup.swift).
+mkdir -p "$APP/Contents/Resources/supabase/functions"
+cp -R supabase/migrations "$APP/Contents/Resources/supabase/"
+for fn in mochi-api mochi-mcp; do
+  mkdir -p "$APP/Contents/Resources/supabase/functions/$fn"
+  cp "supabase/functions/$fn/index.ts" "$APP/Contents/Resources/supabase/functions/$fn/"
+done
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 
-codesign --force --options runtime --entitlements Resources/Mochi.entitlements --sign "$IDENTITY" "$APP"
+# Notarization (release.sh) needs a secure timestamp on Developer ID signatures.
+TIMESTAMP=()
+case "$IDENTITY" in "Developer ID"*) TIMESTAMP=(--timestamp) ;; esac
+codesign --force --options runtime ${TIMESTAMP[@]+"${TIMESTAMP[@]}"} --entitlements Resources/Mochi.entitlements --sign "$IDENTITY" "$APP"
 codesign --verify --strict "$APP"
-[ "$IDENTITY" = "-" ] && echo "note: signed ad hoc. Set MOCHI_SIGN_IDENTITY in mochi.env to keep permissions across rebuilds."
-[ -z "$SUPABASE_URL" ] && echo "note: no Supabase project set, so this build runs local only."
 echo "built $APP ($BUNDLE_ID $VERSION build $BUILD)"
 
 if [ "$INSTALL" = 1 ]; then

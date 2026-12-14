@@ -4,15 +4,18 @@ import Foundation
 import MochiKit
 import Observation
 
-/// Keeps every Mac on the same Mochi. `release.sh` publishes a zip plus latest.json to the private
-/// "releases" bucket of your Supabase project; each Mac asks mochi-api (with its sync key) at
-/// launch and every 6 hours, and gets a short-lived download link.
-/// An update is installed only when you press Install, never while recording, and only after
-/// the download matches its SHA-256 and is signed by the same team as the running app.
+/// Keeps every Mochi up to date, the owner's and everyone he gave it to. `release.sh` publishes a
+/// notarized zip and latest.json as a public GitHub release (Self.feed); every Mac reads
+/// latest.json at launch and every 6 hours. No account or key is involved.
+/// An update is installed only when the person presses Install, never while recording, and only
+/// after the download matches its SHA-256 and is signed by the same team as the running app.
 @Observable
 @MainActor
 final class Updater {
     static let shared = Updater()
+    static let teamID = "MH28FR6W5Y"
+    /// The newest release's latest.json: public, the same for everyone.
+    static let feed = URL(string: "https://github.com/olivierbbommel/mochi-recorder/releases/latest/download/latest.json")!
 
     struct Release: Decodable, Equatable {
         var version: String
@@ -41,20 +44,26 @@ final class Updater {
     @discardableResult
     func check() async -> Bool {
         struct Reply: Decodable { var release: Release? }
-        guard let json = try? await MochiAPI.call(["action": "latest"], legacyToken: CloudSync.token()),
+        guard let json = await latest(),
               let data = try? JSONSerialization.data(withJSONObject: json),
               let reply = try? JSONDecoder().decode(Reply.self, from: data) else { return false }
         available = reply.release.flatMap { $0.build > currentBuild ? $0 : nil }
         return true
     }
 
+    private func latest() async -> [String: Any]? {
+        var req = URLRequest(url: Self.feed, cachePolicy: .reloadIgnoringLocalCacheData)
+        req.timeoutInterval = 30
+        guard let (data, response) = try? await URLSession.shared.data(for: req),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let release = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        return ["release": release]
+    }
+
     /// Check for Updates in the menu: always says what happened.
     func checkAndTell() async {
         let alert = NSAlert()
-        if CloudSync.token() == nil, await Account.shared.email() == nil {
-            alert.messageText = "This Mac is not connected yet"
-            alert.informativeText = "Sign in to your Mochi account in Settings, then check again."
-        } else {
+        do {
             if !(await check()) {
                 alert.messageText = "Mochi could not check for updates"
                 alert.informativeText = "The update server did not answer. Check the connection and try again. You have build \(currentBuild)."
@@ -76,6 +85,17 @@ final class Updater {
             error = "Stop the recording first; Mochi updates between calls."
             return
         }
+        // Opened straight from the download (macOS runs it from a read-only copy), or in a folder
+        // this account cannot change: the swap would fail after Mochi quit. Say so instead.
+        let bundle = Bundle.main.bundleURL
+        if bundle.path.contains("/AppTranslocation/") {
+            error = "Move Mochi to the Applications folder and open it from there, then install the update."
+            return
+        }
+        guard FileManager.default.isWritableFile(atPath: bundle.deletingLastPathComponent().path) else {
+            error = "Mochi cannot update itself in \(bundle.deletingLastPathComponent().path). Download the new version and replace this one."
+            return
+        }
         installing = true
         error = nil
         Task {
@@ -89,7 +109,7 @@ final class Updater {
     }
 
     private func download(_ release: Release) async throws {
-        await check()   // the link lasts 15 minutes: ask for a fresh one
+        await check()   // a newer build may have come out since the banner showed
         // The fresh answer may be a newer build than the banner showed: download and check that
         // one together (checking 234's zip against 233's digest said "damaged").
         let release = available ?? release
@@ -108,18 +128,18 @@ final class Updater {
         let newApp = work.appendingPathComponent("Mochi.app")
         // Same signer as the running app, or nothing is installed.
         try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", newApp.path])
-        let mine = try run("/usr/bin/codesign", ["-dv", Bundle.main.bundleURL.path], stderr: true)
         let info = try run("/usr/bin/codesign", ["-dv", newApp.path], stderr: true)
-        guard let team = Self.teamID(in: mine), Self.teamID(in: info) == team else {
-            throw Problem("The update is not signed by the same team as this Mochi. Not installed.")
-        }
+        guard info.contains("TeamIdentifier=\(Self.teamID)") else { throw Problem("The update is not signed by Mochi's developer. Not installed.") }
 
         // Swap the bundle once this process has quit, then open the new one.
         let target = Bundle.main.bundleURL.path
         let pid = ProcessInfo.processInfo.processIdentifier
         let script = """
         while kill -0 \(pid) 2>/dev/null; do sleep 0.2; done
-        rm -rf '\(target).old' && mv '\(target)' '\(target).old' && mv '\(newApp.path)' '\(target)' && rm -rf '\(target).old'
+        rm -rf '\(target).old'
+        if mv '\(target)' '\(target).old'; then
+          if mv '\(newApp.path)' '\(target)'; then rm -rf '\(target).old'; else mv '\(target).old' '\(target)'; fi
+        fi
         open '\(target)'
         """
         let task = Process()
@@ -127,14 +147,6 @@ final class Updater {
         task.arguments = ["-c", script]
         try task.run()
         NSApp.terminate(nil)
-    }
-
-    /// The TeamIdentifier line of `codesign -dv` output. Nil for ad-hoc signatures ("not set"),
-    /// so an unsigned build never installs updates.
-    private static func teamID(in info: String) -> String? {
-        guard let line = info.split(separator: "\n").first(where: { $0.hasPrefix("TeamIdentifier=") }) else { return nil }
-        let id = String(line.dropFirst("TeamIdentifier=".count))
-        return id.isEmpty || id == "not set" ? nil : id
     }
 
     @discardableResult

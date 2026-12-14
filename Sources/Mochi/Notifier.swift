@@ -61,7 +61,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
                     info: ["call": call.id])
     }
 
-    /// After a summary: tasks are waiting for your review (they are never added on their own).
+    /// After a summary: tasks are waiting for his review (they are never added on their own).
     static func suggestions(_ count: Int, call: Call) {
         shared.post("suggestedTasks", title: count == 1 ? "1 task to review" : "\(count) tasks to review",
                     body: "From \(call.title). Add the ones you want in Tasks.", info: ["call": call.id, "review": "1"])

@@ -11,7 +11,9 @@ struct Meeting: Identifiable, Hashable {
     var end: Date
     var appName: String?
     var attendees: [String]
-    /// The calendar it is in ("Work", "sam@example.com").
+    /// The same people with their full names, as the invite has them.
+    var fullNames: [String] = []
+    /// The calendar it is in ("Work", "owner@example.com").
     var calendarName: String
     /// The call link (Meet, Zoom, Teams, FaceTime...) from the event's URL, location or notes.
     var link: URL? = nil
@@ -25,7 +27,7 @@ struct Meeting: Identifiable, Hashable {
     }
 }
 
-/// Reads the macOS Calendar (which holds your Google Calendar when it is added in System Settings).
+/// Reads the macOS Calendar (which holds his Google Calendar when it is added in System Settings).
 /// Read only: Mochi never writes to a calendar.
 @Observable
 @MainActor
@@ -79,7 +81,7 @@ final class CalendarService {
     }
 
     /// The next 7 days, events with a call link or a call-like title, no all-day events, only from
-    /// the calendars chosen in Settings, and not the ones you declined.
+    /// the calendars chosen in Settings, and not the ones he declined.
     func refresh() {
         guard authorized else { meetings = []; return }
         let start = Date().addingTimeInterval(-3600)
@@ -110,7 +112,7 @@ final class CalendarService {
             .compactMap(Self.meeting).sorted { $0.start < $1.start }
     }
 
-    /// Asks the calendar accounts (your Google Calendar) to fetch now instead of at their next
+    /// Asks the calendar accounts (his Google Calendar) to fetch now instead of at their next
     /// scheduled refresh, so an event added a minute ago shows up. EventKit posts
     /// EKEventStoreChanged when new events land, and `refresh` runs then.
     func syncNow() {
@@ -118,7 +120,7 @@ final class CalendarService {
         store.refreshSourcesIfNecessary()
     }
 
-    /// The calendars Mochi reads, by account: "Google: sam@..., iCloud: Home".
+    /// The calendars Mochi reads, by account: "Google: you@..., iCloud: Home".
     var sourceSummary: String {
         let calendars = store.calendars(for: .event)
         let accounts = Set(calendars.compactMap { $0.source?.title }).sorted()
@@ -139,6 +141,27 @@ final class CalendarService {
         return EventMatch.forRecording(events, from: start, to: end, start: \.start, end: \.end)
     }
 
+    struct Invite: Sendable {
+        var title: String
+        var people: [String]
+        var notes: String?
+    }
+
+    /// Events' titles, the other people's names and notes, by id, past events too (the live
+    /// board's context). Off the main thread, on a store of its own. Read only when the live board
+    /// gathers it; never synced.
+    nonisolated static func invites(_ ids: Set<String>) -> [String: Invite] {
+        guard !ids.isEmpty, EKEventStore.authorizationStatus(for: .event) == .fullAccess else { return [:] }
+        let store = EKEventStore()
+        var out: [String: Invite] = [:]
+        for id in ids {
+            guard let e = store.event(withIdentifier: id) else { continue }
+            let people = (e.attendees ?? []).filter { !$0.isCurrentUser }.compactMap(\.name)
+            out[id] = Invite(title: e.title ?? "Untitled", people: people, notes: e.notes)
+        }
+        return out
+    }
+
     static func meeting(_ e: EKEvent) -> Meeting? {
         guard !e.isAllDay, let id = e.eventIdentifier else { return nil }
         let text = [e.location, e.notes, e.url?.absoluteString].compactMap { $0 }.joined(separator: " ").lowercased()
@@ -151,8 +174,10 @@ final class CalendarService {
         let title = e.title ?? "Untitled"
         let lower = title.lowercased()
         guard app != nil || lower.contains("call") || lower.contains("bellen") else { return nil }
-        let names = (e.attendees ?? []).filter { !$0.isCurrentUser }.compactMap { $0.name?.components(separatedBy: " ").first }
+        let others = (e.attendees ?? []).filter { !$0.isCurrentUser }
+        let names = others.compactMap { $0.name?.components(separatedBy: " ").first }
         return Meeting(id: id, title: title, start: e.startDate, end: e.endDate, appName: app, attendees: names,
+                       fullNames: others.compactMap(\.name),
                        calendarName: e.calendar?.title ?? "Calendar",
                        link: callLink(in: [e.url?.absoluteString, e.location, e.notes].compactMap { $0 }))
     }

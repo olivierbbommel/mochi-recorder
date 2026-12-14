@@ -28,6 +28,41 @@ final class Recorder {
     private var recorder: AVAudioRecorder?
     private var timer: Timer?
     private var call: Call?
+    private var interruptions: NSObjectProtocol?
+    /// Paused by a phone call or Siri, not by the person: carries on by itself afterwards.
+    private var pausedBySystem = false
+
+    /// A phone call, an alarm or Siri takes the microphone: iOS stops the recorder without telling
+    /// it. Show that as paused (the timer stood still while the screen still said recording), and
+    /// carry on when the interruption ends.
+    private func watchInterruptions() {
+        guard interruptions == nil else { return }
+        interruptions = NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification,
+                                                               object: AVAudioSession.sharedInstance(), queue: .main) { note in
+            let info = note.userInfo
+            let type = (info?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap(AVAudioSession.InterruptionType.init)
+            let options = AVAudioSession.InterruptionOptions(rawValue: info?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0)
+            MainActor.assumeIsolated { Recorder.shared.interrupted(type, shouldResume: options.contains(.shouldResume)) }
+        }
+    }
+
+    private func interrupted(_ type: AVAudioSession.InterruptionType?, shouldResume: Bool) {
+        guard let r = recorder else { return }
+        switch type {
+        case .began where state == .recording:
+            r.pause()
+            state = .paused
+            pausedBySystem = true
+        case .ended where state == .paused && pausedBySystem:
+            pausedBySystem = false
+            // Without the resume hint (the other app still holds the mic) it stays paused, and
+            // the Resume button is there.
+            guard shouldResume, (try? AVAudioSession.sharedInstance().setActive(true)) != nil, r.record() else { return }
+            state = .recording
+        default:
+            break
+        }
+    }
 
     func start(title: String) async {
         error = nil
@@ -57,6 +92,8 @@ final class Recorder {
             self.call = call
             try? PhoneModel.shared.storage.save(call)
             state = .recording
+            pausedBySystem = false
+            watchInterruptions()
             elapsed = 0
             timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
                 MainActor.assumeIsolated { Recorder.shared.tick() }
@@ -82,7 +119,13 @@ final class Recorder {
 
     func togglePause() {
         guard let r = recorder else { return }
-        if state == .recording { r.pause(); state = .paused } else if state == .paused { r.record(); state = .recording }
+        pausedBySystem = false
+        if state == .recording { r.pause(); state = .paused }
+        else if state == .paused {
+            // After an interruption the session has to be made active again first.
+            try? AVAudioSession.sharedInstance().setActive(true)
+            if r.record() { state = .recording } else { error = "The microphone is in use by another app. Try again when it is free." }
+        }
     }
 
     /// Stops, saves the call at once, and transcribes it on the phone behind the scenes.

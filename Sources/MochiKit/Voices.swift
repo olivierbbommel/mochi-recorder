@@ -27,8 +27,11 @@ public struct CallSpeaker: Codable, Hashable, Sendable, Identifiable {
     public var voiceprint: [Float]?
     /// The known voice this one was named as, or recognised as for sure.
     public var voiceID: UUID?
-    /// A known voice it probably is, waiting for you to confirm.
+    /// A known voice it probably is, waiting for the owner to confirm.
     public var guessID: UUID?
+    /// The name the call window showed as the active speaker while this voice talked: a
+    /// suggestion only ("Lena?"), never a confirmed name and never learned until he confirms it.
+    public var windowName: String?
 
     public init(id: String, seconds: Double, sampleStart: Double? = nil, sampleEnd: Double? = nil,
                 voiceprint: [Float]? = nil, voiceID: UUID? = nil, guessID: UUID? = nil) {
@@ -207,6 +210,32 @@ public enum Voices {
         return (segs, kept)
     }
 
+    /// A recording whose lines were already split into voices on another device (the iPhone), now
+    /// heard again here: each of its voices gets the voiceprint of the voice found here that speaks
+    /// most during its lines, and a clip from its own longest line. The lines keep their voices, so
+    /// names given on either device stay on the same people.
+    public static func adopt(_ segments: [Segment], spans: [VoiceSpan], found: [CallSpeaker], length: Double = 5) -> [CallSpeaker] {
+        var byID: [String: [Segment]] = [:]
+        for s in segments { if let id = s.speakerID { byID[id, default: []].append(s) } }
+        return byID.map { id, segs -> CallSpeaker in
+            var overlap: [String: Double] = [:]
+            for seg in segs {
+                for sp in spans {
+                    let o = min(seg.end, sp.end) - max(seg.start, sp.start)
+                    if o > 0 { overlap[sp.speakerID, default: 0] += o }
+                }
+            }
+            let best = overlap.max { $0.value < $1.value || ($0.value == $1.value && $0.key > $1.key) }?.key
+            let longest = segs.max { ($0.end - $0.start) < ($1.end - $1.start) }!
+            let span = longest.end - longest.start
+            let start = span > length ? longest.start + (span - length) / 2 : longest.start
+            return CallSpeaker(id: id, seconds: segs.reduce(0) { $0 + max(0, $1.end - $1.start) },
+                               sampleStart: start, sampleEnd: min(longest.end, start + length),
+                               voiceprint: best.flatMap { b in found.first { $0.id == b }?.voiceprint })
+        }
+        .sorted { TranscriptText.speakerNumber($0.id) < TranscriptText.speakerNumber($1.id) }
+    }
+
     /// The seconds each voice speaks.
     public static func seconds(_ spans: [VoiceSpan]) -> [String: Double] {
         var out: [String: Double] = [:]
@@ -257,7 +286,7 @@ public enum Voices {
     }
 
     /// Writes the names of the known voices onto the call's lines and links the voices: sure
-    /// matches get the name, maybes become a guess. Voices you named stay as they are.
+    /// matches get the name, maybes become a guess. Voices the owner named stay as they are.
     public static func applyRecognition(_ matches: [String: Match], speakers: inout [CallSpeaker],
                                         segments: inout [Segment], voices: [Voice]) {
         for i in speakers.indices {
@@ -275,20 +304,35 @@ public enum Voices {
         }
     }
 
-    /// Puts a name on every line of one voice (nil or blank clears it).
+    /// The name that means the owner himself. In an in-person recording one of the room's voices is
+    /// his: naming it "Me" turns its lines into Me lines, like his own track on a call.
+    public static let meName = "Me"
+
+    public static func isMe(_ name: String?) -> Bool {
+        name?.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(meName) == .orderedSame
+    }
+
+    /// Puts a name on every line of one voice (nil or blank clears it). "Me" makes them Me lines;
+    /// any other name makes them the other side's again.
     public static func rename(_ segments: [Segment], speakerID: String, to name: String?) -> [Segment] {
         let clean = name?.trimmingCharacters(in: .whitespacesAndNewlines)
         return segments.map { seg in
-            guard seg.speakerID == speakerID, seg.speaker == .them else { return seg }
+            guard seg.speakerID == speakerID else { return seg }
             var s = seg
-            s.name = (clean?.isEmpty ?? true) ? nil : clean
+            if isMe(clean) {
+                s.speaker = .me
+                s.name = nil
+            } else {
+                s.speaker = .them
+                s.name = (clean?.isEmpty ?? true) ? nil : clean
+            }
             return s
         }
     }
 
     // MARK: Learning
 
-    /// You named a call's voice: link it to the person with that name (a new one when nobody
+    /// The owner named a call's voice: link it to the person with that name (a new one when nobody
     /// has it) and learn the voiceprint. Any earlier link of that voice is taken back first, so a
     /// correction unlearns the wrong person. Returns the voices and the person's id (nil for a blank name).
     public static func learn(name: String, speaker: CallSpeaker, callID: String, voices: [Voice],

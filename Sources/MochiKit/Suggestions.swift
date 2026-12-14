@@ -1,13 +1,13 @@
 import Foundation
 
-/// A task Mochi suggests after a call, waiting for you to review it. It lives in the call's
+/// A task Mochi suggests after a call, waiting for the owner to review it. It lives in the call's
 /// summary (summary.json, and the meeting row's summary in the cloud), so the review state syncs
-/// with the call to the other Mac and the iPhone. Nothing becomes a task until you add it.
+/// with the call to the other Mac and the iPhone. Nothing becomes a task until he adds it.
 public struct TaskSuggestion: Codable, Hashable, Sendable, Identifiable {
     public enum Kind: String, Codable, Sendable {
         /// A new task.
         case add
-        /// A change to a task you already have: a new status, a reason it is blocked, or a deadline.
+        /// A change to a task he already has: a new status, a reason it is blocked, or a deadline.
         case update
     }
 
@@ -19,11 +19,11 @@ public struct TaskSuggestion: Codable, Hashable, Sendable, Identifiable {
     public var kind: Kind
     /// add: the task, short. update: the existing task's text when the suggestion was made.
     public var text: String
-    /// add: the project it goes to. You can change it before adding.
+    /// add: the project it goes to. He can change it before adding.
     public var projectID: String?
-    /// add: the project Mochi picked first, kept so later suggestions learn from your changes.
+    /// add: the project Mochi picked first, kept so later suggestions learn from his changes.
     public var guessedProjectID: String?
-    /// add: a new project Mochi proposes when none fits. Created only when you add the task.
+    /// add: a new project Mochi proposes when none fits. Created only when he adds the task.
     public var newProjectName: String?
     /// add: the deadline. update: a new deadline.
     public var due: Date?
@@ -85,7 +85,7 @@ public struct TaskSuggestion: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
-/// What Claude sends back for suggestions, before it is checked against your projects and tasks.
+/// What Claude sends back for suggestions, before it is checked against his projects and tasks.
 public struct RawSuggestedTask: Sendable {
     public var text: String
     public var project: String
@@ -118,7 +118,7 @@ public struct RawTaskUpdate: Sendable {
 
 /// The checks and bookkeeping around suggestions, shared by the Mac and the iPhone.
 public enum Suggestions {
-    /// At most this many new tasks per call: a short list you can review in a glance.
+    /// At most this many new tasks per call: a short list he can review in a glance.
     public static let maxNew = 6
     /// Open tasks Claude sees (the newest first), so it can skip duplicates and suggest changes.
     public static let maxOpenTasks = 60
@@ -195,7 +195,7 @@ public enum Suggestions {
         return t.isEmpty ? nil : t
     }
 
-    /// Summarise Again keeps your choices: what you added or dismissed is not suggested again, and an
+    /// Summarise Again keeps his choices: what he added or dismissed is not suggested again, and an
     /// earlier answer that is still waiting stays when the new one asks the same.
     public static func carryOver(new: [TaskSuggestion], old: [TaskSuggestion]?) -> [TaskSuggestion] {
         guard let old, !old.isEmpty else { return new }
@@ -208,7 +208,7 @@ public enum Suggestions {
         return decided + fresh
     }
 
-    /// What you changed: suggested tasks that ended up in a different project than Mochi picked
+    /// What he changed: suggested tasks that ended up in a different project than Mochi picked
     /// (changed before adding, or moved later). Newest first, for the next call's request.
     public static func corrections(_ summaries: [Summary], tasks: [TaskItem], projects: [Project], limit: Int = 20)
         -> [(text: String, picked: String?, chosen: String?)] {
@@ -226,8 +226,8 @@ public enum Suggestions {
     }
 
     /// The facts Claude needs to suggest well, as text before the transcript: the call's date, his
-    /// projects with their notes and a few recent tasks each, your open tasks with ids, and the
-    /// projects you corrected.
+    /// projects with their notes and a few recent tasks each, his open tasks with ids, and the
+    /// projects he corrected.
     public static func context(callDate: Date, projects: [Project], tasks: [TaskItem],
                                corrections: [(text: String, picked: String?, chosen: String?)],
                                calendar: Calendar = .current) -> String {
@@ -236,7 +236,7 @@ public enum Suggestions {
         f.timeZone = calendar.timeZone
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "EEEE yyyy-MM-dd"
-        var lines = ["# For the suggested tasks", "", "The call was on \(f.string(from: callDate)).", "", "## Their projects"]
+        var lines = ["# For the suggested tasks", "", "The call was on \(f.string(from: callDate)).", "", "## His projects"]
         if projects.isEmpty { lines.append("(none yet)") }
         for p in projects {
             var line = "- \(p.name)"
@@ -246,7 +246,7 @@ public enum Suggestions {
                 .sorted { $0.createdAt > $1.createdAt }.prefix(5)
             if !recent.isEmpty { lines.append("  recent tasks: " + recent.map { "\"\($0.text)\"" }.joined(separator: "; ")) }
         }
-        lines += ["", "## Their open tasks"]
+        lines += ["", "## His open tasks"]
         let open = openTasks(tasks)
         if open.isEmpty { lines.append("(none)") }
         for t in open {
@@ -257,9 +257,9 @@ public enum Suggestions {
             lines.append(line)
         }
         if !corrections.isEmpty {
-            lines += ["", "## Projects they corrected (learn from these)"]
+            lines += ["", "## Projects he corrected (learn from these)"]
             for c in corrections {
-                lines.append("- \"\(c.text)\": they put it in \(c.chosen ?? "no project"), not \(c.picked ?? "no project")")
+                lines.append("- \"\(c.text)\": he put it in \(c.chosen ?? "no project"), not \(c.picked ?? "no project")")
             }
         }
         return lines.joined(separator: "\n")

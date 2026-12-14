@@ -57,6 +57,8 @@ struct TasksView: View {
     @AppStorage("taskLayout") private var layout: TaskLayout = .list
     /// All tasks, or one project's: "" is all, "none" is tasks without a project.
     @AppStorage("taskProjectFilter") private var projectFilter = ""
+    /// Off hides done tasks (nothing is deleted), like Reminders' Show Completed.
+    @AppStorage("showCompletedTasks") private var showCompleted = true
     @State private var state = TaskEditState()
 
     /// The project shown: the one this view is for, else the filter's.
@@ -69,7 +71,11 @@ struct TasksView: View {
         return projectID == shown.id
     }
 
-    private var tasks: [TaskItem] { model.tasks.filter { matches($0.projectID) } }
+    /// Every task in this view, done ones too.
+    private var allTasks: [TaskItem] { model.tasks.filter { matches($0.projectID) } }
+    /// The tasks shown: done ones only while Show Completed is on.
+    private var tasks: [TaskItem] { showCompleted ? allTasks : allTasks.filter { !$0.done } }
+    private var statuses: [TaskStatus] { showCompleted ? TaskStatus.ordered : TaskStatus.ordered.filter { $0 != .done } }
 
     /// Suggested tasks waiting for review (for a project: the ones Mochi put in it).
     private var review: [PendingSuggestion] {
@@ -96,7 +102,7 @@ struct TasksView: View {
         }
         .animation(.snappy, value: review)
         .navigationTitle(title)
-            .navigationSubtitle("\(tasks.filter { !$0.done }.count) open")
+            .navigationSubtitle(subtitle)
             .task(id: model.newTaskID) {
                 // Edit the new task once its row exists: focusing in the same tick as the insert is ignored.
                 guard let id = model.newTaskID else { return }
@@ -106,22 +112,41 @@ struct TasksView: View {
             }
     }
 
+    private var subtitle: String {
+        let open = allTasks.filter { !$0.done }.count
+        let hidden = showCompleted ? 0 : allTasks.count - open
+        return hidden > 0 ? "\(open) open · \(hidden) completed hidden" : "\(open) open"
+    }
+
     @ViewBuilder private var content: some View {
         Group {
-            if tasks.isEmpty {
+            if tasks.isEmpty && !allTasks.isEmpty {
+                // Everything left is done and hidden.
+                ContentUnavailableView {
+                    Label("All Done", systemImage: "checkmark.circle")
+                } description: {
+                    Text(allTasks.count == 1 ? "1 completed task is hidden." : "\(allTasks.count) completed tasks are hidden.")
+                } actions: {
+                    Button("Show Completed") { showCompleted = true }
+                }
+            } else if tasks.isEmpty {
                 ContentUnavailableView(shown == nil && !showingNone ? "No tasks" : "No tasks here", systemImage: "checklist",
                                        description: Text("Press ⌘N to add one."))
             } else if layout == .board {
-                TaskBoard(tasks: tasks, project: shown, state: $state)
+                TaskBoard(tasks: tasks, statuses: statuses, project: shown, state: $state)
             } else {
                 List(selection: $state.selection) {
-                    ForEach(TaskStatus.ordered) { status in
+                    ForEach(statuses) { status in
                         let items = sorted(tasks.filter { $0.status == status })
                         if !items.isEmpty {
                             SwiftUI.Section {
                                 ForEach(items) { TaskListRow(task: $0, state: $state) }
                             } header: {
-                                StatusHeader(status: status, count: items.count)
+                                HStack {
+                                    StatusHeader(status: status, count: items.count)
+                                    Spacer()
+                                    if status == .done { ClearCompletedButton(tasks: items) }
+                                }
                             }
                         }
                     }
@@ -141,9 +166,10 @@ struct TasksView: View {
                 .labelStyle(.iconOnly)
                 .help("Show tasks as a list or a board")
             }
-            if project == nil {
-                ToolbarItem(placement: .primaryAction) {
-                    Menu {
+            ToolbarItem(placement: .primaryAction) {
+                let filtered = (project == nil && !projectFilter.isEmpty) || !showCompleted
+                Menu {
+                    if project == nil {
                         Picker("Project", selection: $projectFilter) {
                             Text("All Projects").tag("")
                             Divider()
@@ -155,12 +181,14 @@ struct TasksView: View {
                             Text("No Project").tag("none")
                         }
                         .pickerStyle(.inline)
-                    } label: {
-                        Label("Project", systemImage: projectFilter.isEmpty ? "line.3.horizontal.decrease.circle"
-                                                                     : "line.3.horizontal.decrease.circle.fill")
+                        Divider()
                     }
-                    .help(shown.map { "Showing \($0.name). Choose a project to show." } ?? "Show one project's tasks")
+                    Toggle("Show Completed", isOn: $showCompleted)
+                } label: {
+                    Label("Filter", systemImage: filtered ? "line.3.horizontal.decrease.circle.fill"
+                                                         : "line.3.horizontal.decrease.circle")
                 }
+                .help(project == nil ? "Choose a project to show, or hide completed tasks" : "Show or hide completed tasks")
             }
             ToolbarItem(placement: .primaryAction) {
                 Button { _ = model.addTask(project: shown) } label: {
@@ -211,6 +239,32 @@ private struct TaskListActions: ViewModifier {
                 // Picking another row ends the edit (the editor saves as it closes).
                 if let editing = state.editing, let new, editing != new { state.editing = nil }
             }
+    }
+}
+
+/// "Clear" on the Done section and column, like Reminders: deletes the completed tasks shown,
+/// on every device, after one confirmation. Show Completed is the way to keep them but hide them.
+struct ClearCompletedButton: View {
+    @Environment(AppModel.self) private var model
+    let tasks: [TaskItem]
+    @State private var confirming = false
+
+    var body: some View {
+        if !tasks.isEmpty {
+            Button("Clear") { confirming = true }
+                .buttonStyle(.borderless)
+                .font(.subheadline)
+                .help("Delete the \(tasks.count) completed task\(tasks.count == 1 ? "" : "s") shown")
+                .confirmationDialog(tasks.count == 1 ? "Delete 1 completed task?" : "Delete \(tasks.count) completed tasks?",
+                                    isPresented: $confirming) {
+                    Button("Delete", role: .destructive) {
+                        withAnimation { model.deleteTasks(Set(tasks.map(\.id))) }
+                    }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("They are deleted on all your devices. To keep them but hide them, turn off Show Completed in the filter menu.")
+                }
+        }
     }
 }
 
@@ -490,16 +544,19 @@ struct TaskListRow: View {
 struct TaskBoard: View {
     @Environment(AppModel.self) private var model
     let tasks: [TaskItem]
+    /// The columns: Done is left out while completed tasks are hidden.
+    let statuses: [TaskStatus]
     let project: Project?
     @Binding var state: TaskEditState
 
     var body: some View {
         GeometryReader { geo in
-            // Four columns share the width; below 165 pt each the board scrolls sideways.
-            let width = max(165, (geo.size.width - 40 - 3 * 14) / 4)
+            // The columns share the width; below 165 pt each the board scrolls sideways.
+            let n = CGFloat(max(statuses.count, 1))
+            let width = max(165, (geo.size.width - 40 - (n - 1) * 14) / n)
             ScrollView(.horizontal) {
                 HStack(alignment: .top, spacing: 14) {
-                    ForEach(TaskStatus.ordered) { status in
+                    ForEach(statuses) { status in
                         BoardColumn(status: status, tasks: tasks.filter { $0.status == status }, project: project,
                                     width: width, state: $state)
                     }
@@ -526,6 +583,7 @@ struct BoardColumn: View {
             HStack {
                 StatusHeader(status: status, count: tasks.count)
                 Spacer()
+                if status == .done { ClearCompletedButton(tasks: tasks) }
                 Button { _ = model.addTask(status: status, project: project) } label: { Image(systemName: "plus") }
                     .buttonStyle(.borderless)
                     .help("New task in \(status.title)")

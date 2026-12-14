@@ -1,15 +1,16 @@
 import Foundation
 import Security
+import os
 
-/// Your Mochi account: one email, signed in with a link sent to it (Supabase Auth, no
+/// The owner's Mochi account: one email, signed in with a link sent to it (Supabase Auth, no
 /// password). Every device (Mac, iPhone) holds its own session in its Keychain and can be signed
-/// out on its own. The cloud functions only serve the owner's email (MOCHI_OWNER_EMAIL).
+/// out on its own. The cloud functions only serve the owner's email. Which Supabase project it
+/// is comes from MochiServer (the owner's unless this device was given a server code).
 public actor Account {
     public static let shared = Account()
 
-    /// Your Supabase project and its publishable key (MochiConfig). Nil in a local-only build.
-    public static var project: URL? { MochiConfig.supabaseURL }
-    public static var publishableKey: String? { MochiConfig.publishableKey }
+    /// The publishable key (MochiServer): public by design, it only lets a device ask for a
+    /// sign-in link. Nothing here runs before the device has a server.
     /// Where the emailed link sends the device back to (the app's URL scheme).
     public static let callback = "mochi://auth"
 
@@ -21,13 +22,13 @@ public actor Account {
     }
 
     public enum Problem: LocalizedError {
-        case http(Int, String), notSignedIn, badLink, notConfigured
+        case http(Int, String), notSignedIn, badLink, noServer
         public var errorDescription: String? {
             switch self {
             case .http(let code, let body): "Sign-in failed (\(code)): \(body.prefix(160))"
             case .notSignedIn: "Not signed in."
             case .badLink: "That sign-in link did not work. Ask for a new one."
-            case .notConfigured: "This build has no Supabase project set. See the README, \"Sync and the Claude connector\"."
+            case .noServer: "Set up Mochi sync first."
             }
         }
     }
@@ -41,7 +42,7 @@ public actor Account {
 
     /// Emails a sign-in link to `email`. Opening it on this device signs it in.
     public func sendLink(to email: String) async throws {
-        guard let project = Self.project, let key = Self.publishableKey else { throw Problem.notConfigured }
+        guard let project = MochiServer.project, let key = MochiServer.publishableKey else { throw Problem.noServer }
         var req = URLRequest(url: project.appendingPathComponent("auth/v1/otp"))
         req.url = URL(string: req.url!.absoluteString + "?redirect_to=" + Self.callback.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!)
         req.httpMethod = "POST"
@@ -70,9 +71,8 @@ public actor Account {
 
     /// A valid access token, refreshed when it is about to expire. nil when signed out.
     public func accessToken() async -> String? {
-        guard var s = session() else { return nil }
+        guard var s = session(), let project = MochiServer.project, let key = MochiServer.publishableKey else { return nil }
         if s.expiresAt.timeIntervalSinceNow > 120 { return s.accessToken }
-        guard let project = Self.project, let key = Self.publishableKey else { return nil }
         var req = URLRequest(url: URL(string: project.absoluteString + "/auth/v1/token?grant_type=refresh_token")!)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "content-type")
@@ -114,7 +114,13 @@ public actor Account {
                                               kSecAttrService as String: "mochi",
                                               kSecAttrAccount as String: "MOCHI_SESSION"] }
 
+    /// Demo and test runs (MOCHI_ROOT set) never touch the real session: the item is shared with
+    /// the installed Mochi, so a test copy that signs out (pasting a server code does) would sign
+    /// the real one out too.
+    static var isTestRun: Bool { ProcessInfo.processInfo.environment["MOCHI_ROOT"] != nil }
+
     private static func keychainRead() -> Data? {
+        guard !isTestRun else { return nil }
         var q = base
         q[kSecReturnData as String] = true
         var item: CFTypeRef?
@@ -123,6 +129,7 @@ public actor Account {
     }
 
     private static func keychainWrite(_ data: Data) {
+        guard !isTestRun else { return }
         SecItemDelete(base as CFDictionary)
         var add = base
         add[kSecValueData as String] = data
@@ -130,7 +137,10 @@ public actor Account {
         SecItemAdd(add as CFDictionary, nil)
     }
 
-    private static func keychainDelete() { SecItemDelete(base as CFDictionary) }
+    private static func keychainDelete() {
+        guard !isTestRun else { return }
+        SecItemDelete(base as CFDictionary)
+    }
 
     static func email(fromJWT jwt: String) -> String? {
         let parts = jwt.split(separator: ".")
@@ -146,10 +156,10 @@ public actor Account {
 /// Calls the mochi-api function as the signed-in account (or, on a Mac set up before accounts,
 /// with its sync key).
 public enum MochiAPI {
-    public static var endpoint: URL? { MochiConfig.function("mochi-api") }
+    public static var endpoint: URL? { MochiServer.function("mochi-api") }
 
     public static func call(_ body: [String: Any], legacyToken: String? = nil) async throws -> [String: Any] {
-        guard let endpoint else { throw Account.Problem.notConfigured }
+        guard let endpoint else { throw Account.Problem.noServer }
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.timeoutInterval = 60
@@ -166,6 +176,9 @@ public enum MochiAPI {
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         guard status == 200 else {
+            let detail = String(decoding: data.prefix(300), as: UTF8.self)
+            Logger(subsystem: "com.example.mochi", category: "sync")
+                .error("mochi-api \(body["action"] as? String ?? "?", privacy: .public) HTTP \(status): \(detail, privacy: .public)")
             throw NSError(domain: "Mochi", code: status, userInfo: [NSLocalizedDescriptionKey: json["error"] as? String ?? "HTTP \(status)"])
         }
         return json

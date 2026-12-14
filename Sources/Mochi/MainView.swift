@@ -165,6 +165,8 @@ struct TranscriptView: View {
     var live = false
     /// Calls without separate voices: the name for the whole other side.
     var onRenameThem: ((String) -> Void)?
+    /// The turn a timestamp in the notes jumped to: tinted for a moment.
+    var highlight: UUID? = nil
     @State private var naming: Turn?
     @State private var newName = ""
 
@@ -175,9 +177,15 @@ struct TranscriptView: View {
             ForEach(turns) { turn in
                 TurnRow(turn: turn, call: call, voices: voices, live: live) {
                     let label = TranscriptText.label(turn, call: call, voices: voices)
-                    newName = label == "Them" || label.hasPrefix("Speaker ") ? "" : label
+                    newName = label == "Them" || label == "Me" || label.hasPrefix("Speaker ") ? "" : label
                     naming = turn
                 }
+                .padding(.vertical, 6)
+                .padding(.horizontal, 8)
+                .background(Color.accentColor.opacity(highlight == turn.id ? 0.14 : 0), in: .rect(cornerRadius: 8))
+                .padding(.vertical, -6)
+                .padding(.horizontal, -8)
+                .animation(.easeOut(duration: 0.4), value: highlight)
                 .id(turn.id)
                 .popover(isPresented: Binding(get: { naming?.id == turn.id }, set: { if !$0 { naming = nil } }),
                          arrowEdge: .leading) {
@@ -205,11 +213,14 @@ struct NameVoicePopover: View {
     var body: some View {
         let speakerID = turn.speakerID
         let guess = speakerID.flatMap { model.guessName(call.id, $0) }
+        let byVoice = speakerID.flatMap { model.voiceGuess(call.id, $0) } != nil
         let canPlay = speakerID.flatMap { model.speakers(call.id)?.speaker($0)?.sampleStart } != nil
-        let suggestions = model.nameSuggestions(call.id).filter { $0.caseInsensitiveCompare(name) != .orderedSame }.prefix(6)
+        let shown = guess.flatMap { turn.name == nil ? $0 : nil }
+        let suggestions = model.nameSuggestions(call.id)
+            .filter { $0.caseInsensitiveCompare(name) != .orderedSame && $0.caseInsensitiveCompare(shown ?? "") != .orderedSame }.prefix(6)
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Text(speakerID == nil ? "Name for the other side" : "Who is this?").font(.headline)
+                Text(speakerID == nil ? "Name for the other side" : (turn.speaker == .me ? "This is you" : "Who is this?")).font(.headline)
                 Spacer(minLength: 12)
                 if let speakerID, canPlay {
                     let playing = model.playingSample == "\(call.id)/\(speakerID)"
@@ -225,23 +236,28 @@ struct NameVoicePopover: View {
             }
             if let guess, turn.name == nil {
                 HStack(spacing: 6) {
-                    Image(systemName: "waveform.badge.magnifyingglass").foregroundStyle(.secondary)
-                    Text("Sounds like \(guess)").foregroundStyle(.secondary)
+                    Image(systemName: byVoice ? "waveform.badge.magnifyingglass" : "rectangle.inset.filled.and.person.filled")
+                        .foregroundStyle(.secondary)
+                    Text(byVoice ? "Sounds like \(guess)" : "Shown as \(guess) in the call").foregroundStyle(.secondary)
                     Spacer(minLength: 8)
                     Button("Yes, \(guess)") { done(guess) }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                 }
             }
-            TextField(voices > 1 ? "Speaker \(turn.speakerID.map(TranscriptText.speakerNumber) ?? 1)" : "Them", text: $name)
+            TextField(voices > 1 || TranscriptText.isInPerson(call) ? "Speaker \(turn.speakerID.map(TranscriptText.speakerNumber) ?? 1)" : "Them", text: $name)
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 240)
                 .onSubmit { done(name) }
+            if speakerID != nil && TranscriptText.isInPerson(call) && turn.speaker != .me {
+                Button { done(Voices.meName) } label: { Label("That's Me", systemImage: "person.fill") }
+                    .controlSize(.small)
+            }
             if !suggestions.isEmpty {
                 FlowChips(names: Array(suggestions)) { done($0) }
                     .frame(width: 240, alignment: .leading)
             }
-            if speakerID != nil {
+            if speakerID != nil && canPlay {
                 Text("Mochi remembers this voice on this Mac and names it on your next calls.")
                     .font(.caption).foregroundStyle(.tertiary)
                     .frame(width: 240, alignment: .leading)
@@ -288,7 +304,7 @@ struct TurnRow: View {
 
     private var color: Color {
         if turn.speaker == .me { return .accentColor }
-        guard voices > 1, let id = turn.speakerID else { return .secondary }
+        guard voices > 1 || TranscriptText.isInPerson(call), let id = turn.speakerID else { return .secondary }
         return Self.voiceColors[(TranscriptText.speakerNumber(id) - 1) % Self.voiceColors.count]
     }
 
@@ -312,9 +328,9 @@ struct TurnRow: View {
                 .foregroundStyle(color)
                 .lineLimit(1)
                 .truncationMode(.tail)
-                .onTapGesture { if turn.speaker == .them, !live { onTapThem() } }
-                .help(turn.speaker == .them && !live
-                      ? (guess.map { "Sounds like \($0). Click to confirm or rename." }
+                .onTapGesture { if (turn.speaker == .them || turn.speakerID != nil), !live { onTapThem() } }
+                .help((turn.speaker == .them || turn.speakerID != nil) && !live
+                      ? (guess.map { "Probably \($0). Click to confirm or rename." }
                          ?? (turn.speakerID == nil ? "Click to name the other side" : "Click to hear and name this voice"))
                       : "")
                 Text(TranscriptText.clock(turn.start))
@@ -346,6 +362,63 @@ struct Banner: View {
         }
         .padding(10)
         .background(.quaternary, in: .rect(cornerRadius: 10))
+    }
+}
+
+/// A feature the person has not used yet, pointed out once where it applies. A tip goes away for
+/// good when its close button is pressed or the feature is used (`Tip.done`).
+enum Tip: String {
+    /// Click a speaker label to name the voice.
+    case nameVoice
+    /// What Suggested Tasks are.
+    case suggestedTasks
+    /// How a recording starts.
+    case firstRecording
+
+    var key: String { "tip.\(rawValue)" }
+
+    var text: String {
+        switch self {
+        case .nameVoice:
+            "Click a speaker's label to hear the voice and give it a name. Mochi recognises that person on your next calls."
+        case .suggestedTasks:
+            "These are things you said you would do in this call. Add the ones you want as tasks. Nothing is added by itself."
+        case .firstRecording:
+            "Join a call and Mochi offers to record it. You can also start and stop yourself at any time, here or from the menu bar."
+        }
+    }
+
+    /// The feature was used: its tip is not shown again.
+    static func done(_ tip: Tip) {
+        if !UserDefaults.standard.bool(forKey: tip.key) { UserDefaults.standard.set(true, forKey: tip.key) }
+    }
+}
+
+struct TipView: View {
+    let tip: Tip
+    @AppStorage private var done: Bool
+
+    init(_ tip: Tip) {
+        self.tip = tip
+        _done = AppStorage(wrappedValue: false, tip.key)
+    }
+
+    var body: some View {
+        if !done {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: "lightbulb.fill").foregroundStyle(.yellow)
+                Text(tip.text).font(.callout).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                Button { withAnimation(.snappy) { done = true } } label: { Image(systemName: "xmark") }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .help("Got it")
+                    .accessibilityLabel("Dismiss tip")
+            }
+            .padding(10)
+            .background(.yellow.opacity(0.12), in: .rect(cornerRadius: 10))
+            .frame(maxWidth: 680, alignment: .leading)
+        }
     }
 }
 
@@ -440,5 +513,115 @@ struct ProjectEditor: View {
             model.section = .project(p.id)
         }
         dismiss()
+    }
+}
+
+
+/// Above an in-person transcript: each voice heard in the room, how long it spoke and a line it
+/// said, with its clip when the audio is on this Mac. Clicking one names it ("That's Me", an
+/// invitee, a known person or a typed name), and the transcript follows.
+struct RoomVoices: View {
+    @Environment(AppModel.self) private var model
+    let call: Call
+    let segments: [Segment]
+    @State private var naming: String?
+    @State private var newName = ""
+
+    var body: some View {
+        let _ = model.voicesVersion
+        let overview = TranscriptText.voiceOverview(segments)
+        let hasAudio = model.storage.track("them", of: call.id) != nil
+        if model.findingSpeakers.contains(call.id) {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text("Telling the voices apart. About a minute for an hour of talk.").font(.caption).foregroundStyle(.tertiary)
+            }
+            .padding(.bottom, 4)
+        } else if overview.isEmpty {
+            if hasAudio && call.status == .ready && !model.refining.contains(call.id) && !segments.isEmpty {
+                Button { model.findRoomSpeakers(call.id) } label: {
+                    Label("Tell the Voices Apart", systemImage: "person.2.wave.2")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Give each person in the room their own label.")
+                .padding(.bottom, 4)
+            } else if !segments.isEmpty {
+                Label("Everyone is in one block for now. Mochi on your iPhone tells the voices apart and sends the audio here.",
+                      systemImage: "person.2.wave.2")
+                    .font(.caption).foregroundStyle(.tertiary)
+                    .padding(.bottom, 4)
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Who's speaking?").font(.headline)
+                    Text("Click a voice to name it. The transcript follows.").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    if hasAudio && model.speakers(call.id) == nil {
+                        Button("Match Voices") { model.findRoomSpeakers(call.id) }
+                            .controlSize(.small)
+                            .help("Hear the voices on this Mac too: clips to play, and people Mochi knows named for you.")
+                    }
+                }
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 220, maximum: 340), spacing: 10, alignment: .top)],
+                          alignment: .leading, spacing: 10) {
+                    ForEach(overview) { v in card(v, count: overview.count) }
+                }
+            }
+            .padding(14)
+            .background(.quaternary.opacity(0.35), in: .rect(cornerRadius: 12))
+            .frame(maxWidth: 700, alignment: .leading)
+            .padding(.bottom, 8)
+            .task {
+                // Screenshot runs only (MOCHI_NAME_VOICE=s2): open the naming popover on that voice.
+                guard let id = ProcessInfo.processInfo.environment["MOCHI_NAME_VOICE"] else { return }
+                try? await Task.sleep(for: .seconds(1.5))
+                naming = id
+            }
+        }
+    }
+
+    @ViewBuilder private func card(_ v: TranscriptText.VoiceOverview, count: Int) -> some View {
+        let guess = v.speaker == .them && v.name == nil ? model.guessName(call.id, v.speakerID) : nil
+        let label = v.speaker == .me ? "Me" : (v.name ?? guess.map { "\($0)?" } ?? "Speaker \(TranscriptText.speakerNumber(v.speakerID))")
+        let color: Color = v.speaker == .me ? .accentColor
+            : TurnRow.voiceColors[(TranscriptText.speakerNumber(v.speakerID) - 1) % TurnRow.voiceColors.count]
+        let canPlay = model.speakers(call.id)?.speaker(v.speakerID)?.sampleStart != nil
+        let playing = model.playingSample == "\(call.id)/\(v.speakerID)"
+        let turn = Turn(id: UUID(), speaker: v.speaker, start: v.quoteStart, text: v.quote, speakerID: v.speakerID, name: v.name)
+        HStack(alignment: .top, spacing: 10) {
+            Button { model.playSample(call.id, v.speakerID) } label: {
+                Image(systemName: playing ? "stop.fill" : "play.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .frame(width: 28, height: 28)
+                    .background(color.opacity(0.16), in: .circle)
+                    .foregroundStyle(color)
+                    .contentTransition(.symbolEffect(.replace))
+            }
+            .buttonStyle(.plain)
+            .disabled(!canPlay)
+            .opacity(canPlay ? 1 : 0.45)
+            .help(canPlay ? "Play a few seconds of this voice" : "The clip plays once the audio is on this Mac")
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(label).font(.callout.weight(.semibold)).foregroundStyle(color).italic(guess != nil && v.name == nil)
+                    Text(TranscriptText.duration(v.seconds)).font(.caption).foregroundStyle(.tertiary)
+                }
+                Text("\u{201C}\(v.quote)\u{201D}").font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(10)
+        .background(.background.opacity(0.7), in: .rect(cornerRadius: 10))
+        .contentShape(.rect)
+        .onTapGesture { newName = v.name ?? ""; naming = v.speakerID }
+        .popover(isPresented: Binding(get: { naming == v.speakerID }, set: { if !$0 { naming = nil } }), arrowEdge: .bottom) {
+            NameVoicePopover(call: call, turn: turn, voices: max(count, 2), name: $newName) { name in
+                model.nameSpeaker(call.id, v.speakerID, name)
+                naming = nil
+            }
+        }
     }
 }

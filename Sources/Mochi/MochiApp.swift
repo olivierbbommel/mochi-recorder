@@ -29,6 +29,14 @@ struct MochiApp: App {
         .restorationBehavior(.disabled)
         .defaultPosition(.center)
 
+        Window("Set Up Mochi Sync", id: "sync-setup") {
+            ServerSetupSheet().environment(model)
+        }
+        .windowResizability(.contentSize)
+        .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
+        .defaultPosition(.center)
+
         Settings {
             SettingsView().environment(model)
         }
@@ -54,8 +62,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     try await Account.shared.handle(url)
                     await CloudSync.shared.refreshAccount()
                     CloudSync.shared.start()
-                    _ = await Updater.shared.check()
                     NotificationCenter.default.post(name: .accountChanged, object: nil)
+                    await CloudSync.shared.syncAccountKeys()
+                    _ = await Updater.shared.check()
                 } catch {
                     let alert = NSAlert(error: error)
                     alert.runModal()
@@ -74,6 +83,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task {
                 await CloudSync.shared.refreshAccount()
                 CloudSync.shared.start()
+                await CloudSync.shared.syncAccountKeys()
             }
             Updater.shared.start()
             if !UserDefaults.standard.bool(forKey: "didFinishWelcome") {
@@ -129,6 +139,7 @@ enum CapturePermission {
 
 struct MochiCommands: Commands {
     let model: AppModel
+    @AppStorage("showCompletedTasks") private var showCompleted = true
 
     var body: some Commands {
         CommandGroup(after: .newItem) {
@@ -159,6 +170,9 @@ struct MochiCommands: Commands {
             Button("Upcoming") { model.section = .upcoming }.keyboardShortcut("2")
             Button("Calls") { model.section = .calls }.keyboardShortcut("3")
             Button("Tasks") { model.section = .tasks }.keyboardShortcut("4")
+            Divider()
+            Toggle("Show Completed Tasks", isOn: $showCompleted)
+                .keyboardShortcut("h", modifiers: [.command, .shift])
             Divider()
         }
         CommandGroup(after: .appInfo) {

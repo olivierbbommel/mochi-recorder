@@ -18,6 +18,10 @@ enum Compressor {
                 let wav = folder.appendingPathComponent("\(name).wav")
                 guard FileManager.default.fileExists(atPath: wav.path) else { continue }
                 let m4a = folder.appendingPathComponent("\(name).m4a")
+                // An .m4a already there is the call's real track: never swap it for a WAV that is
+                // empty or shorter (a stray file must not cost the recording).
+                if FileManager.default.fileExists(atPath: m4a.path),
+                   let kept = seconds(m4a), (seconds(wav) ?? 0) < kept - 0.5 { continue }
                 try? FileManager.default.removeItem(at: m4a)
                 let p = Process()
                 p.executableURL = URL(fileURLWithPath: "/usr/bin/afconvert")

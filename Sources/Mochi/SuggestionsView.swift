@@ -1,8 +1,8 @@
 import MochiKit
 import SwiftUI
 
-// Suggested tasks: what Mochi thinks you have to do after a call, waiting for your review.
-// Nothing here becomes a task until you press + (or Add All).
+// Suggested tasks: what Mochi thinks the owner has to do after a call, waiting for his review.
+// Nothing here becomes a task until he presses + (or Add All).
 
 /// The project chip on a suggestion: the project it goes to, or a proposed new one ("New: Lumen"),
 /// as a menu to change it.
@@ -137,7 +137,7 @@ struct SuggestionRow: View {
         return line
     }
 
-    /// Where an added task went: its project now (you may have moved it since).
+    /// Where an added task went: its project now (he may have moved it since).
     private var placedProject: Project? {
         let task = model.tasks.first { $0.id == suggestion.taskCreated }
         return model.project(task?.projectID ?? suggestion.projectID)
@@ -181,6 +181,7 @@ struct SuggestedTasksCard: View {
         let visible = suggestions.filter { $0.state != .dismissed }
         let pending = suggestions.filter(\.isPending)
         VStack(alignment: .leading, spacing: 10) {
+            if !pending.isEmpty { TipView(.suggestedTasks) }
             HStack(alignment: .firstTextBaseline) {
                 Text("Suggested Tasks").font(.title3.weight(.semibold))
                 if !pending.isEmpty {

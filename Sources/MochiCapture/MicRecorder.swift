@@ -39,11 +39,14 @@ final class MicRecorder {
     private var peak: Float = 0
     private(set) var gaps: [(at: Double, seconds: Double, why: String)] = []
     private var paused = false
+    private var writeFailed = false
     /// 48 kHz mono samples as written, with the file time of the first one. Called on the IO queue.
     var onSamples: (([Float], Double) -> Void)?
     /// Wall clock of the first sample (seconds since 1970), 0 before it.
     private(set) var firstWall: Double = 0
     private var lastBuffer: Date?
+    /// Set by `finish`: the recorder never opens a device (or the file) again after it.
+    private var finished = false
 
     init(out: URL) {
         self.out = out
@@ -55,6 +58,7 @@ final class MicRecorder {
     /// Start on `id`, or move to it. A no-op when already on it.
     func use(_ id: AudioObjectID) throws {
         guard id != deviceID || procID == nil else { return }
+        guard !queue.sync(execute: { finished }) else { throw CAError(what: "mic (the recording has finished)", status: -1) }
         stopDevice(why: "switching to \(readString(id, kAudioObjectPropertyName) ?? "?")")
         var asbd = AudioStreamBasicDescription()
         var addr = address(kAudioDevicePropertyStreamFormat, kAudioObjectPropertyScopeInput)
@@ -85,7 +89,7 @@ final class MicRecorder {
             procID = nil
             throw error
         }
-        log("mic: recording \(deviceName) at \(Int(format.sampleRate)) Hz, \(format.channelCount) ch")
+        log("mic: recording \(deviceName) at \(hz(format.sampleRate)) Hz, \(format.channelCount) ch")
     }
 
     private func stopDevice(why: String) {
@@ -115,16 +119,17 @@ final class MicRecorder {
             firstHostNanos = nanos
             // Wall clock of the first sample, from its host time (not from when the callback ran).
             let nowNanos = AudioConvertHostTimeToNanos(AudioGetCurrentHostTime())
-            let wall = Date().timeIntervalSince1970 - Double(nowNanos - nanos) / 1e9
+            // Signed: a timestamp a hair ahead of "now" must not underflow UInt64 and trap.
+            let wall = Date().timeIntervalSince1970 - (Double(nowNanos) - Double(nanos)) / 1e9
             firstWall = wall
             let info: [String: Any] = ["first_sample_wall": wall, "first_sample_host_ns": nanos, "device": deviceName]
             if let data = try? JSONSerialization.data(withJSONObject: info, options: [.sortedKeys]) { try? data.write(to: sidecar) }
         }
         // Device switched or paused: the missing time is silence.
-        if stoppedAt > 0, let last = lastIO, nanos > last.nanos {
+        if stoppedAt > 0, let last = lastIO, nanos > last.nanos, last.rate > 0 {
             fillSilence(Double(nanos - last.nanos) / 1e9 - Double(last.frames) / last.rate, why: "while the mic switched device")
             stoppedAt = 0
-        } else if let last = lastIO, nanos > last.nanos {
+        } else if let last = lastIO, nanos > last.nanos, last.rate > 0 {
             let pause = Double(nanos - last.nanos) / 1e9 - Double(last.frames) / last.rate
             if pause > 0.03 { fillSilence(pause, why: "while the device paused") }
         }
@@ -132,7 +137,7 @@ final class MicRecorder {
            let next = AVAudioFormat(commonFormat: format.commonFormat, sampleRate: rate,
                                     channels: format.channelCount, interleaved: format.isInterleaved),
            let rewrapped = AVAudioPCMBuffer(pcmFormat: next, bufferListNoCopy: input, deallocator: nil) {
-            log("mic: buffers now arrive at \(Int(rate)) Hz")
+            log("mic: buffers now arrive at \(hz(rate)) Hz")
             setInput(next)
             format = next
             buffer = rewrapped
@@ -149,8 +154,9 @@ final class MicRecorder {
         }
         lastBuffer = Date()
         if paused { return }
-        guard let converter, let target else { return }
-        let capacity = AVAudioFrameCount((Double(buffer.frameLength) * target.sampleRate / format.sampleRate).rounded(.up)) + 64
+        guard let converter, let target, format.sampleRate > 0,
+              let capacity = SilenceFill.frames(Double(buffer.frameLength) * target.sampleRate / format.sampleRate, extra: 64)
+        else { return }
         guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return }
         var given = false
         var error: NSError?
@@ -161,7 +167,13 @@ final class MicRecorder {
             return buffer
         }
         if output.frameLength > 0 {
-            try? file.write(from: output)
+            // A write that fails (disk full, folder gone) must not count as saved audio: the
+            // timer then stops growing and the app says the audio stopped reaching the disk.
+            do { try file.write(from: output) } catch {
+                if !writeFailed { writeFailed = true; log("mic: could not write to the file: \(error.localizedDescription)") }
+                return
+            }
+            writeFailed = false
             if let onSamples, let data = output.floatChannelData {
                 onSamples(Array(UnsafeBufferPointer(start: data[0], count: Int(output.frameLength))),
                           Double(framesWritten) / MicRecorder.fileRate)
@@ -173,14 +185,14 @@ final class MicRecorder {
     /// On `queue`.
     private func fillSilence(_ seconds: Double, why: String) {
         guard seconds > 0, let file, let target, framesWritten > 0 else { return }
-        let frames = AVAudioFrameCount(seconds * MicRecorder.fileRate)
-        guard let silence = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: frames) else { return }
-        silence.frameLength = frames
-        try? file.write(from: silence)
         let at = Double(framesWritten) / MicRecorder.fileRate
-        framesWritten += AVAudioFramePosition(frames)
-        gaps.append((at, seconds, why))
-        log(String(format: "mic: filled %.2f s with silence at %.1f s %@", seconds, at, why))
+        let frames = SilenceFill.write(seconds: seconds, rate: MicRecorder.fileRate, format: target, to: file)
+        guard frames > 0 else { return }
+        framesWritten += frames
+        let filled = Double(frames) / MicRecorder.fileRate
+        gaps.append((at, filled, why))
+        log(String(format: "mic: filled %.2f s with silence at %.1f s %@%@", filled, at, why,
+                   SilenceFill.capped(seconds) ? String(format: " (the gap was %.0f s; capped)", seconds) : ""))
     }
 
     func startWall() -> Double { queue.sync { firstWall } }
@@ -201,6 +213,7 @@ final class MicRecorder {
     }
 
     func finish() -> (seconds: Double, peak: Float, gaps: Int) {
+        queue.sync { finished = true }
         stopDevice(why: "finished")
         return queue.sync {
             file = nil

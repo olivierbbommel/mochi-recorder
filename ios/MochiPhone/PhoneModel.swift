@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import MochiKit
 import MochiTranscribe
@@ -30,12 +31,32 @@ final class PhoneModel {
     /// While the speech model downloads (first use only): what is happening and how far, 0...1.
     private(set) var modelStatus: (text: String, fraction: Double)?
 
-    private var pendingMeetings: Set<String> = []
-    private var pushTasks = false
+    // What still has to reach the cloud survives the app being closed (iOS ends it whenever it
+    // likes): without this a task deleted offline came back, and an edit waited for the next one.
+    @ObservationIgnored private var pendingMeetings: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "pendingMeetings") ?? []) {
+        didSet { UserDefaults.standard.set(Array(pendingMeetings), forKey: "pendingMeetings") }
+    }
+    /// True at launch: the first sync sends the tasks, the cloud keeps whichever edit is newer.
+    @ObservationIgnored private var pushTasks = true
     /// Projects made here (from a suggested task), not in the cloud yet.
     private var newProjects: [Project] = []
-    private var taskTombstones: [[String: Any]] = []
-    private var meetingTombstones: [[String: Any]] = []
+    @ObservationIgnored private var taskTombstones: [[String: Any]] = PhoneModel.loadRows("taskTombstones") {
+        didSet { Self.saveRows(taskTombstones, "taskTombstones") }
+    }
+    @ObservationIgnored private var meetingTombstones: [[String: Any]] = PhoneModel.loadRows("meetingTombstones") {
+        didSet { Self.saveRows(meetingTombstones, "meetingTombstones") }
+    }
+    @ObservationIgnored private var syncAgain = false
+
+    nonisolated private static func loadRows(_ key: String) -> [[String: Any]] {
+        guard let data = UserDefaults.standard.data(forKey: key) else { return [] }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] ?? []
+    }
+
+    nonisolated private static func saveRows(_ rows: [[String: Any]], _ key: String) {
+        if rows.isEmpty { UserDefaults.standard.removeObject(forKey: key) }
+        else if let data = try? JSONSerialization.data(withJSONObject: rows) { UserDefaults.standard.set(data, forKey: key) }
+    }
 
     static let deviceName = UIDevice.current.name.isEmpty ? "iPhone" : UIDevice.current.name
 
@@ -68,6 +89,20 @@ final class PhoneModel {
 
     var signedIn: Bool { email != nil }
 
+    /// Points this iPhone at another Mochi server (a server code from supabase/new-backend.sh),
+    /// or back to the built-in one with nil. Only before signing in: a session belongs to the
+    /// server that issued it. An iPhone still on the starting projects gets the new owner's.
+    func useServer(_ setup: MochiServer.Setup?) async {
+        let starting = Set(projects.map(\.id)) == Set(Project.defaults.map(\.id))
+        await Account.shared.signOut()
+        MochiServer.use(setup)
+        if starting || projects.isEmpty {
+            projects = Project.defaults
+            try? storage.saveProjects(projects)
+        }
+        await refreshAccount()
+    }
+
     // MARK: Lookups
 
     func call(_ id: String?) -> Call? { calls.first { $0.id == id } }
@@ -99,13 +134,164 @@ final class PhoneModel {
                     Task { @MainActor in PhoneModel.shared.modelStatus = (text, fraction) }
                 }
                 modelStatus = nil
-                let segments = try await Transcriber.shared.transcribe(file: file, speaker: .them)
-                try storage.saveTranscript(TranscriptText.clean(segments), for: id)
+                let samples = try await Self.decode(file)
+                // Who speaks when in the room. Optional: without it the transcript reads as paragraphs.
+                let found = try? await SpeakerFinder.shared.find(samples: samples)
+                var segments = try await Transcriber.shared.transcribe(track: samples, speaker: .them,
+                                                                       breaks: Voices.changes(found?.spans ?? []))
+                segments = TranscriptText.clean(segments)
+                if let found, !found.spans.isEmpty { segments = labelVoices(id, found: found, segments: segments) }
+                try storage.saveTranscript(segments, for: id)
             } catch {
                 transcribeErrors[id] = error.localizedDescription
             }
             if let c = call(id) { save(c) }
         }
+    }
+
+    private nonisolated static func decode(_ file: URL) async throws -> [Float] {
+        try await Task.detached(priority: .userInitiated) { try Transcriber.samples(of: file) }.value
+    }
+
+    // MARK: Voices (in-person recordings; prints stay on this iPhone, names sync on the lines)
+
+    /// Recordings whose voices are being told apart.
+    private(set) var findingSpeakers: Set<String> = []
+    /// "<call id>/<speaker id>" while its clip plays.
+    private(set) var playingSample: String?
+    @ObservationIgnored private var samplePlayer: AVAudioPlayer?
+    @ObservationIgnored private var sampleStop: Task<Void, Never>?
+
+    /// The recording's audio is on this iPhone (it was recorded here and not deleted).
+    func hasAudio(_ id: String) -> Bool {
+        FileManager.default.fileExists(atPath: storage.folder(for: id).appendingPathComponent("them.m4a").path)
+    }
+
+    func speakers(_ id: String) -> CallSpeakers? { storage.speakers(for: id) }
+
+    /// Links a fresh pass's voices to the lines, names the ones this iPhone knows for sure (the owner
+    /// himself included, once he said "That's me" on an earlier recording), notes guesses, and
+    /// saves speakers.json. A new pass over a recording takes back what its voices taught before.
+    private func labelVoices(_ id: String, found: SpeakerFinder.Found, segments: [Segment]) -> [Segment] {
+        let assigned = Voices.assign(segments, spans: found.spans)
+        var (segs, speakers) = Voices.compact(assigned, speakers: found.speakers)
+        var known = storage.loadVoices()
+        if let old = storage.speakers(for: id) {
+            for sp in old.speakers { known = Voices.forget(speakerID: sp.id, callID: id, voices: known) }
+            try? storage.saveVoices(known)
+        }
+        let matches = Voices.recognise(speakers, among: known, excludingCall: id)
+        Voices.applyRecognition(matches, speakers: &speakers, segments: &segs, voices: known)
+        try? storage.saveSpeakers(CallSpeakers(speakers: speakers, trackOffset: 0), for: id)
+        return segs
+    }
+
+    /// Tells the voices apart in a recording made before Mochi did that, keeping its transcript.
+    func findSpeakers(_ id: String) {
+        guard hasAudio(id), !findingSpeakers.contains(id) else { return }
+        findingSpeakers.insert(id)
+        transcribeErrors[id] = nil
+        let file = storage.folder(for: id).appendingPathComponent("them.m4a")
+        let background = UIApplication.shared.beginBackgroundTask(withName: "Voices")
+        Task {
+            defer {
+                findingSpeakers.remove(id)
+                UIApplication.shared.endBackgroundTask(background)
+            }
+            do {
+                let samples = try await Self.decode(file)
+                let found = try await SpeakerFinder.shared.find(samples: samples)
+                let segments = storage.transcript(for: id)
+                guard !found.spans.isEmpty, !segments.isEmpty else {
+                    try? storage.saveSpeakers(CallSpeakers(speakers: [], trackOffset: 0), for: id)
+                    version += 1
+                    return
+                }
+                // Lines were cut at pauses, not at voice changes: re-cut them so a line never
+                // runs across two people (the words and times come from the speech model again).
+                var fresh = try await Transcriber.shared.transcribe(track: samples, speaker: .them,
+                                                                    breaks: Voices.changes(found.spans))
+                fresh = TranscriptText.clean(fresh)
+                let labelled = labelVoices(id, found: found, segments: fresh.isEmpty ? segments : fresh)
+                try? storage.saveTranscript(labelled, for: id)
+                if let c = call(id) { save(c) }
+            } catch {
+                transcribeErrors[id] = "The voices could not be told apart: \(error.localizedDescription)"
+            }
+            version += 1
+        }
+    }
+
+    /// The owner named one voice ("Me" for himself; blank clears it): every line of it gets the name,
+    /// the name syncs with the transcript, and this iPhone learns the voice for next time.
+    func nameSpeaker(_ id: String, _ speakerID: String, _ name: String) {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let segments = Voices.rename(storage.transcript(for: id), speakerID: speakerID, to: clean)
+        try? storage.saveTranscript(segments, for: id)
+        if var info = storage.speakers(for: id), let i = info.speakers.firstIndex(where: { $0.id == speakerID }) {
+            let learned = Voices.isMe(clean) ? Voices.meName : clean
+            let (known, voiceID) = Voices.learn(name: learned, speaker: info.speakers[i], callID: id, voices: storage.loadVoices())
+            info.speakers[i].voiceID = voiceID
+            info.speakers[i].guessID = nil
+            try? storage.saveVoices(known)
+            try? storage.saveSpeakers(info, for: id)
+        }
+        version += 1
+        if let c = call(id) { save(c) }   // stamps it, so the names sync
+    }
+
+    /// The name this iPhone thinks a voice has but is not sure of.
+    func guessName(_ id: String, _ speakerID: String) -> String? {
+        guard let guess = speakers(id)?.speaker(speakerID)?.guessID else { return nil }
+        return storage.loadVoices().first { $0.id == guess }?.name
+    }
+
+    /// Names to offer: people in meetings around that time, people this iPhone knows by voice, then
+    /// names already given to voices in other recordings and calls (they sync from the Mac too).
+    func nameSuggestions(_ id: String) -> [String] {
+        var out: [String] = []
+        if let call = call(id) {
+            let around = events.filter { abs($0.start.timeIntervalSince(call.startedAt)) < 2 * 3600 }
+            out += around.flatMap(\.attendees)
+        }
+        out += storage.loadVoices().sorted { $0.updatedAt > $1.updatedAt }.map(\.name)
+        for c in calls.prefix(40) where c.id != id {
+            out += storage.transcript(for: c.id).compactMap(\.name)
+        }
+        var seen: Set<String> = Set(Summary.ownNames.map { $0.lowercased() })
+        if let mine = call(id) { for s in storage.transcript(for: mine.id) { if let n = s.name { seen.insert(n.lowercased()) } } }
+        return out.filter { !$0.isEmpty && !$0.contains("@") && seen.insert($0.lowercased()).inserted }
+    }
+
+    /// Plays a few seconds of one voice. Again stops it.
+    func playSample(_ id: String, _ speakerID: String, at start: Double? = nil, length: Double = 6) {
+        let key = "\(id)/\(speakerID)"
+        let wasPlaying = playingSample == key
+        stopSample()
+        let sp = speakers(id)?.speaker(speakerID)
+        guard !wasPlaying, let from = start ?? sp?.sampleStart, hasAudio(id) else { return }
+        let until = start == nil ? (sp?.sampleEnd ?? from + length) : from + length
+        let file = storage.folder(for: id).appendingPathComponent("them.m4a")
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        guard let player = try? AVAudioPlayer(contentsOf: file) else { return }
+        player.currentTime = from
+        guard player.play() else { return }
+        samplePlayer = player
+        playingSample = key
+        sampleStop = Task {
+            try? await Task.sleep(for: .seconds(max(1, until - from)))
+            guard !Task.isCancelled else { return }
+            stopSample()
+        }
+    }
+
+    func stopSample() {
+        sampleStop?.cancel()
+        sampleStop = nil
+        samplePlayer?.stop()
+        samplePlayer = nil
+        playingSample = nil
     }
 
     /// Calls recorded here whose transcript never got written (the app was closed mid-way, or the
@@ -199,6 +385,18 @@ final class PhoneModel {
     /// Summaries are files: read them again only after a sync or an edit, not on every redraw.
     @ObservationIgnored private var suggestionCache: (key: String, list: [PendingSuggestion])?
 
+    /// Ticks or unticks a next step in a call's notes; saved and synced with the call.
+    func toggleNextStep(_ callID: String, _ index: Int) {
+        guard var s = storage.summary(for: callID) else { return }
+        var steps = s.steps
+        guard steps.indices.contains(index) else { return }
+        steps[index].done.toggle()
+        s.nextSteps = steps
+        try? storage.saveSummary(s, for: callID)
+        version += 1
+        if let c = call(callID) { save(c) }
+    }
+
     private func editSuggestion(_ callID: String, _ id: UUID, _ change: (inout TaskSuggestion) -> Void) {
         guard var s = storage.summary(for: callID), var list = s.suggestions,
               let i = list.firstIndex(where: { $0.id == id }) else { return }
@@ -213,7 +411,8 @@ final class PhoneModel {
         guard let s = summary(callID)?.suggestions?.first(where: { $0.id == id }), s.isPending else { return }
         switch s.kind {
         case .add:
-            var projectID = s.projectID
+            // A project deleted since the suggestion was made is no project.
+            var projectID = projects.first { $0.id == s.projectID }?.id
             if projectID == nil, let name = s.newProjectName {
                 if let existing = Suggestions.project(named: name, in: projects) {
                     projectID = existing.id
@@ -259,6 +458,18 @@ final class PhoneModel {
         for p in pendingSuggestions where callID == nil || p.callID == callID { acceptSuggestion(p.callID, p.id) }
     }
 
+    /// Deletes several tasks at once (Clear on the Done section), with one save and one push.
+    func deleteTasks(_ ids: Set<UUID>) {
+        for t in tasks where ids.contains(t.id) {
+            var row = Self.taskRow(t)
+            row["deleted"] = true
+            row["updated_at"] = Self.iso(Date())
+            taskTombstones.append(row)
+        }
+        tasks.removeAll { ids.contains($0.id) }
+        saveTasks()
+    }
+
     func deleteTask(_ id: UUID) {
         guard let t = tasks.first(where: { $0.id == id }) else { return }
         var row = Self.taskRow(t)
@@ -289,9 +500,18 @@ final class PhoneModel {
     }
 
     func sync() async {
-        guard signedIn, !syncing else { return }
+        guard signedIn else { return }
+        // One at a time; a change made while a round runs gets its own round right after.
+        guard !syncing else { syncAgain = true; return }
         syncing = true
-        defer { syncing = false }
+        defer {
+            syncing = false
+            if syncAgain { syncAgain = false; scheduleSync(after: 1) }
+        }
+        // Taken and cleared before the push: an edit made while it is in flight sets the flag again.
+        let sendTasks = pushTasks
+        pushTasks = false
+        var pushed = false
         do {
             var push: [String: Any] = ["action": "push"]
             // Projects first: the tasks and calls sent with them point at them.
@@ -306,13 +526,13 @@ final class PhoneModel {
             let sentMeetingTombstones = meetingTombstones.count
             push["meetings"] = meetingIDs.compactMap { call($0).map(meetingRow) } + meetingTombstones
             let sentTombstones = taskTombstones.count
-            if pushTasks || !taskTombstones.isEmpty { push["tasks"] = tasks.map(Self.taskRow) + taskTombstones }
+            if sendTasks || !taskTombstones.isEmpty { push["tasks"] = tasks.map(Self.taskRow) + taskTombstones }
             if (push["meetings"] as? [Any])?.isEmpty == false || push["tasks"] != nil || push["projects"] != nil {
                 _ = try await MochiAPI.call(push)
             }
+            pushed = true
             newProjects.removeAll { p in sentProjects.contains { $0.id == p.id } }
             pendingMeetings.subtract(meetingIDs)
-            pushTasks = false
             taskTombstones.removeFirst(min(sentTombstones, taskTombstones.count))
             meetingTombstones.removeFirst(min(sentMeetingTombstones, meetingTombstones.count))
 
@@ -337,7 +557,82 @@ final class PhoneModel {
             syncError = nil
             version += 1
         } catch {
+            if !pushed { pushTasks = pushTasks || sendTasks }
             syncError = error.localizedDescription
+        }
+        Task { await sendAudio() }
+    }
+
+    // MARK: Audio hand-off to the Mac (in-person recordings)
+
+    /// Recordings whose audio already went to the Mac.
+    private var audioSent: Set<String> {
+        get { Set(UserDefaults.standard.stringArray(forKey: "audioSent") ?? []) }
+        set { UserDefaults.standard.set(Array(newValue.suffix(200)), forKey: "audioSent") }
+    }
+    @ObservationIgnored private var sendingAudio = false
+
+    /// Sends the audio of this week's in-person recordings, once each, so the Mac can tell their
+    /// voices apart with the people it already knows. Shrunk first (speech at 32 kbps).
+    func sendAudio() async {
+        guard signedIn, !sendingAudio else { return }
+        sendingAudio = true
+        defer { sendingAudio = false }
+        let week = Date().addingTimeInterval(-7 * 86_400)
+        for c in calls where c.appName == "In person" && c.startedAt > week && c.status != .recording
+            && !audioSent.contains(c.id) && hasAudio(c.id) && !processing.contains(c.id) && !findingSpeakers.contains(c.id)
+            && !storage.transcript(for: c.id).isEmpty {
+            let source = storage.folder(for: c.id).appendingPathComponent("them.m4a")
+            let small = FileManager.default.temporaryDirectory.appendingPathComponent("\(c.id)-handoff.m4a")
+            do {
+                try await Task.detached(priority: .utility) { try Self.shrink(source, to: small) }.value
+                try await AudioHandoff.upload(c.id, file: small)
+                audioSent.insert(c.id)
+            } catch {
+                // Tried again on the next sync.
+            }
+            try? FileManager.default.removeItem(at: small)
+        }
+    }
+
+    /// Speech-only copy: 16 kHz mono AAC at 32 kbps (about 14 MB an hour).
+    nonisolated static func shrink(_ source: URL, to destination: URL) throws {
+        try? FileManager.default.removeItem(at: destination)
+        let input = try AVAudioFile(forReading: source)
+        let settings: [String: Any] = [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 16_000,
+                                       AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 32_000]
+        let output = try AVAudioFile(forWriting: destination, settings: settings,
+                                     commonFormat: .pcmFormatFloat32, interleaved: false)
+        guard let converter = AVAudioConverter(from: input.processingFormat, to: output.processingFormat) else {
+            throw NSError(domain: "Mochi", code: 3, userInfo: [NSLocalizedDescriptionKey: "Audio could not be converted."])
+        }
+        let chunk: AVAudioFrameCount = 48_000
+        let ratio = output.processingFormat.sampleRate / input.processingFormat.sampleRate
+        while true {
+            let atEnd = input.framePosition >= input.length
+            var inBuf: AVAudioPCMBuffer?
+            if !atEnd {
+                guard let b = AVAudioPCMBuffer(pcmFormat: input.processingFormat, frameCapacity: chunk) else { break }
+                try input.read(into: b, frameCount: chunk)
+                inBuf = b
+            }
+            let frames = Double(inBuf?.frameLength ?? 0)
+            guard let outBuf = AVAudioPCMBuffer(pcmFormat: output.processingFormat,
+                                                frameCapacity: AVAudioFrameCount(frames * ratio) + 4096) else { break }
+            var fed = false
+            var error: NSError?
+            let status = converter.convert(to: outBuf, error: &error) { _, state in
+                if let inBuf, !fed {
+                    fed = true
+                    state.pointee = .haveData
+                    return inBuf
+                }
+                state.pointee = atEnd ? .endOfStream : .noDataNow
+                return nil
+            }
+            if let error { throw error }
+            if outBuf.frameLength > 0 { try output.write(from: outBuf) }
+            if atEnd && (status == .endOfStream || status == .error || outBuf.frameLength == 0) { break }
         }
     }
 
@@ -442,6 +737,9 @@ final class PhoneModel {
             "transcript_text": TranscriptText.copyText(call: call, segments: segments),
             "notes": storage.notes(for: call.id),
             "updated_at": Self.iso(call.updatedAt ?? call.startedAt),
+            // Every row sends every column: in a batch with a delete marker, a missing "deleted"
+            // becomes null and the whole push is refused (the Mac's 9-10 Dec outage).
+            "deleted": false,
         ]
         row["app_name"] = call.appName ?? NSNull()
         row["project_id"] = call.projectID ?? NSNull()

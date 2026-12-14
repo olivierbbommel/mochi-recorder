@@ -34,13 +34,13 @@ final class PillController {
 
     var enabled: Bool { UserDefaults.standard.object(forKey: "showPill") as? Bool ?? true }
 
-    /// You tucked the pill away: kept across calls.
+    /// He tucked the pill away: kept across calls.
     var tucked: Bool {
         get { access(keyPath: \.tucked); return UserDefaults.standard.bool(forKey: "pillCollapsed") }
         set { withMutation(keyPath: \.tucked) { UserDefaults.standard.set(newValue, forKey: "pillCollapsed") } }
     }
 
-    /// Tucked away, unless something needs you: the recording broke or the call seems over.
+    /// Tucked away, unless something needs him: the recording broke or the call seems over.
     /// The Saved notice after Stop has no session, so it shows in the pill.
     var wantsBubble: Bool {
         guard tucked, let s = AppModel.shared.session else { return false }
@@ -210,7 +210,7 @@ final class PillController {
     private func makePanel() -> NSPanel {
         let panel = Self.floatingPanel(size: Self.pillSize, label: "Mochi recording", content: PillView())
         panel.isMovableByWindowBackground = true
-        // Before the bubble the frame was autosaved under this name; keep where you had put it.
+        // Before the bubble the frame was autosaved under this name; keep where he had put it.
         if panel.setFrameUsingName("MochiPill") {
             panel.setFrame(NSRect(origin: panel.frame.origin, size: Self.pillSize), display: false)
         } else if let screen = NSScreen.main {
@@ -328,6 +328,15 @@ struct RecordingPillContent: View {
                     SideTraces(me: session.micLevel, them: session.themLevel, dim: session.paused)
                     if case .attention(let why) = session.health {
                         Text(why).foregroundStyle(.orange).font(.body.weight(.medium)).lineLimit(1)
+                    }
+                    if session.board != nil {
+                        Button { model.showBoard() } label: {
+                            Image(systemName: "rectangle.3.group").frame(width: 28, height: 28)
+                        }
+                        .buttonStyle(.glass)
+                        .buttonBorderShape(.circle)
+                        .help("Show the live board")
+                        .accessibilityLabel("Show the live board")
                     }
                     Button { model.togglePause() } label: {
                         Image(systemName: session.paused ? "play.fill" : "pause.fill").frame(width: 28, height: 28)

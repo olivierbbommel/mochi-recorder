@@ -29,7 +29,7 @@ struct Dot: View {
     }
 }
 
-/// "Sam’s Mac mini" reads as "Mac mini" in lists.
+/// "the owner’s Mac mini" reads as "Mac mini" in lists.
 func shortDevice(_ name: String?) -> String? {
     guard let name else { return nil }
     for sep in ["’s ", "'s "] {
@@ -85,7 +85,7 @@ struct CallsTab: View {
                                         Label("Copy Transcript", systemImage: "doc.on.doc")
                                     }
                                     if let s = model.summary(call.id) {
-                                        Button { UIPasteboard.general.string = s.markdown } label: { Label("Copy Summary", systemImage: "text.quote") }
+                                        Button { UIPasteboard.general.string = s.markdown } label: { Label("Copy Notes", systemImage: "text.quote") }
                                     }
                                     Menu("Set Project") {
                                         ForEach(model.projects) { p in Button(p.name) { model.setProject(call.id, p) } }
@@ -163,7 +163,14 @@ struct CallRow: View {
 struct CallDetail: View {
     @Environment(PhoneModel.self) private var model
     let id: String
+    /// 1 Quick Notes, 2 Full Notes, 0 Transcript (like Gemini's notes tabs).
     @State private var tab = Root.debugArg("-detailTab").flatMap(Int.init) ?? 0
+    @State private var tabPicked = Root.debugArg("-detailTab") != nil
+    /// The transcript turn a timestamp in the Full Notes jumped to.
+    @State private var highlight: UUID?
+    @State private var scrollTarget: UUID?
+    /// The notes as a PDF for the share sheet, made when a notes tab shows.
+    @State private var pdfURL: URL?
     @State private var notes = ""
     @State private var copied = false
     @State private var renaming: String?
@@ -171,15 +178,39 @@ struct CallDetail: View {
     @Environment(\.dismiss) private var dismiss
     @FocusState private var notesFocused: Bool
 
-    private func shareText(_ call: Call) -> String {
-        var text = TranscriptText.copyText(call: call, segments: model.transcript(id))
-        if let s = model.summary(id) { text += "\n\nSummary\n\n" + s.markdown }
-        return text
+    private var full: Bool { tab == 2 }
+
+    /// What Copy puts on the clipboard: the notes on a notes tab, else the transcript.
+    private func copyText(_ call: Call) -> String {
+        if tab != 0, let s = model.summary(id) { return NotesDocument.markdown(s, call: call, full: full) }
+        return TranscriptText.copyText(call: call, segments: model.transcript(id))
+    }
+
+    /// A timestamp in the notes: show that moment in the transcript.
+    private func seek(_ seconds: Double) {
+        let turns = TranscriptText.shownTurns(call: model.call(id) ?? Call(id: id, title: "", startedAt: Date()),
+                                              segments: model.transcript(id))
+        guard let turn = turns.last(where: { $0.start <= seconds + 1 }) ?? turns.first else { return }
+        tab = 0
+        tabPicked = true
+        highlight = turn.id
+        Task {
+            try? await Task.sleep(for: .milliseconds(120))
+            scrollTarget = turn.id
+            try? await Task.sleep(for: .seconds(2.5))
+            if highlight == turn.id { highlight = nil }
+        }
+    }
+
+    private func makePDF(_ call: Call) {
+        guard tab != 0, let s = model.summary(id) else { pdfURL = nil; return }
+        pdfURL = PhoneNotesPDF.file(s, call: call, full: full)
     }
 
     var body: some View {
         let _ = model.version
         if let call = model.call(id) {
+            ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(call.title).font(.title2.bold())
@@ -198,34 +229,49 @@ struct CallDetail: View {
                         .font(.subheadline).foregroundStyle(.secondary)
                         .padding(.horizontal, 10).padding(.vertical, 4).background(.quaternary, in: .capsule)
                     }
-                    Picker("View", selection: $tab) {
+                    Picker("View", selection: Binding(get: { tab }, set: { tab = $0; tabPicked = true })) {
+                        Text("Quick Notes").tag(1)
+                        Text("Full Notes").tag(2)
                         Text("Transcript").tag(0)
-                        Text("Summary").tag(1)
-                        Text("Notes").tag(2)
                     }
                     .pickerStyle(.segmented)
                     .padding(.vertical, 6)
                     switch tab {
-                    case 0: transcript(call)
-                    case 1: SummaryView(call: call)
-                    default:
-                        TextEditor(text: $notes)
-                            .focused($notesFocused)
-                            .frame(minHeight: 260)
-                            .scrollContentBackground(.hidden)
-                            .padding(8).background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 12))
-                            .onChange(of: notes) { _, text in model.saveNotes(text, for: id) }
+                    case 1:
+                        PhoneNotesView(call: call, mode: .quick, seek: seek)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Your Notes").font(.headline).foregroundStyle(.secondary)
+                            TextEditor(text: $notes)
+                                .focused($notesFocused)
+                                .frame(minHeight: 200)
+                                .scrollContentBackground(.hidden)
+                                .padding(8).background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 12))
+                                .onChange(of: notes) { _, text in model.saveNotes(text, for: id) }
+                        }
+                        .padding(.top, 18)
+                    case 2: PhoneNotesView(call: call, mode: .full, seek: seek)
+                    default: transcript(call)
                     }
                 }
                 .padding()
             }
+            .onChange(of: scrollTarget) { _, target in
+                guard let target else { return }
+                withAnimation(.easeInOut(duration: 0.3)) { proxy.scrollTo(target, anchor: .center) }
+                scrollTarget = nil
+            }
+            }
+            .onAppear {
+                if !tabPicked { tabPicked = true; tab = model.summary(id) == nil ? 0 : 1 }
+                makePDF(call)
+            }
+            .onChange(of: tab) { _, _ in makePDF(call) }
+            .onChange(of: model.version) { _, _ in makePDF(call) }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        let summary = model.summary(id)
-                        UIPasteboard.general.string = tab == 1 && summary != nil ? summary!.markdown
-                            : TranscriptText.copyText(call: call, segments: model.transcript(id))
+                        UIPasteboard.general.string = copyText(call)
                         UINotificationFeedbackGenerator().notificationOccurred(.success)
                         copied = true
                         Task { try? await Task.sleep(for: .seconds(1.2)); copied = false }
@@ -233,7 +279,7 @@ struct CallDetail: View {
                         // An explicit HStack: toolbars drop a Label's title, and the words are the point.
                         HStack(spacing: 6) {
                             Image(systemName: copied ? "checkmark" : "doc.on.doc").contentTransition(.symbolEffect(.replace))
-                            Text(copied ? "Copied" : (tab == 1 && model.summary(id) != nil ? "Copy Summary" : "Copy Transcript"))
+                            Text(copied ? "Copied" : (tab != 0 && model.summary(id) != nil ? "Copy Notes" : "Copy Transcript"))
                         }
                         .font(.subheadline.weight(.semibold))
                     }
@@ -241,12 +287,30 @@ struct CallDetail: View {
                 }
                 ToolbarSpacer(.fixed, placement: .topBarTrailing)
                 ToolbarItem(placement: .topBarTrailing) {
-                    ShareLink(item: shareText(call)) { Label("Share", systemImage: "square.and.arrow.up") }
+                    Menu {
+                        if tab != 0, let s = model.summary(id) {
+                            Section(full ? "Full Notes" : "Quick Notes") {
+                                if let pdfURL {
+                                    ShareLink(item: pdfURL, preview: SharePreview(NotesDocument.fileName(call: call, full: full))) {
+                                        Label("Share as PDF", systemImage: "doc.richtext")
+                                    }
+                                }
+                                ShareLink(item: NotesDocument.markdown(s, call: call, full: full)) {
+                                    Label("Share as Text (Markdown)", systemImage: "text.alignleft")
+                                }
+                            }
+                        }
+                        ShareLink(item: TranscriptText.copyText(call: call, segments: model.transcript(id))) {
+                            Label("Share Transcript", systemImage: "text.quote")
+                        }
+                    } label: { Label("Share", systemImage: "square.and.arrow.up") }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
                         if let s = model.summary(id) {
-                            Button { UIPasteboard.general.string = s.markdown } label: { Label("Copy Summary", systemImage: "text.quote") }
+                            Button { UIPasteboard.general.string = NotesDocument.markdown(s, call: call, full: true) } label: {
+                                Label("Copy Full Notes", systemImage: "text.quote")
+                            }
                         }
                         Button { UIPasteboard.general.string = TranscriptText.copyText(call: call, segments: model.transcript(id)) } label: {
                             Label("Copy Transcript", systemImage: "doc.on.doc")
@@ -277,11 +341,11 @@ struct CallDetail: View {
     }
 
     @ViewBuilder private func transcript(_ call: Call) -> some View {
-        let inPerson = TranscriptText.isInPerson(call)
-        let turns = inPerson ? TranscriptText.paragraphs(model.transcript(id)) : TranscriptText.turns(model.transcript(id))
-        if inPerson && !turns.isEmpty {
-            Label("One microphone, so no speaker split. Paragraphs follow the pauses.", systemImage: "mic")
-                .font(.footnote).foregroundStyle(.secondary)
+        let segments = model.transcript(id)
+        let paragraphs = TranscriptText.readsAsParagraphs(call, segments)
+        let turns = TranscriptText.shownTurns(call: call, segments: segments)
+        if TranscriptText.isInPerson(call) && !turns.isEmpty && !model.processing.contains(id) {
+            WhosSpeaking(call: call, segments: segments)
         }
         if model.processing.contains(id) {
             if let status = model.modelStatus {
@@ -304,86 +368,149 @@ struct CallDetail: View {
         } else if turns.isEmpty {
             Text("No speech was heard in this recording.").foregroundStyle(.secondary)
         }
-        let voices = TranscriptText.voiceCount(model.transcript(id))
+        let voices = TranscriptText.voiceCount(segments)
         LazyVStack(alignment: .leading, spacing: 14) {
             ForEach(turns) { turn in
                 VStack(alignment: .leading, spacing: 3) {
-                    if inPerson {
+                    if paragraphs {
                         Text(TranscriptText.clock(turn.start)).font(.footnote.weight(.medium)).foregroundStyle(.tertiary).monospacedDigit()
                     } else {
-                        Text(TranscriptText.label(turn, call: call, voices: voices))
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(turn.speaker == .me ? Color.accentColor : .secondary)
+                        HStack(spacing: 6) {
+                            Text(TranscriptText.label(turn, call: call, voices: voices))
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(VoiceColor.of(turn.speaker, turn.speakerID, inPerson: TranscriptText.isInPerson(call), voices: voices))
+                            if TranscriptText.isInPerson(call) {
+                                Text(TranscriptText.clock(turn.start)).font(.footnote).foregroundStyle(.tertiary).monospacedDigit()
+                            }
+                        }
                     }
                     Text(turn.text).font(.body).textSelection(.enabled)
                 }
+                .padding(.vertical, 6).padding(.horizontal, 8)
+                .background(Color.accentColor.opacity(highlight == turn.id ? 0.14 : 0), in: .rect(cornerRadius: 8))
+                .padding(.vertical, -6).padding(.horizontal, -8)
+                .animation(.easeOut(duration: 0.4), value: highlight)
+                .id(turn.id)
             }
         }
     }
 }
 
-struct SummaryView: View {
+/// One colour per voice, the same on the Mac.
+enum VoiceColor {
+    static let palette: [Color] = [.orange, .purple, .teal, .pink, .indigo, .brown, .mint]
+
+    static func of(_ speaker: Speaker, _ speakerID: String?, inPerson: Bool, voices: Int) -> Color {
+        if speaker == .me { return .accentColor }
+        guard voices > 1 || inPerson, let id = speakerID else { return .secondary }
+        return palette[(TranscriptText.speakerNumber(id) - 1) % palette.count]
+    }
+}
+
+/// Above an in-person transcript: each voice Mochi heard in the room, with a clip to play and a line
+/// it said, to name it. Before the voices are told apart, the button that does it.
+struct WhosSpeaking: View {
     @Environment(PhoneModel.self) private var model
     let call: Call
+    let segments: [Segment]
+    @State private var typing: String?
+    @State private var typed = ""
 
     var body: some View {
-        if let s = model.summary(call.id) {
-            VStack(alignment: .leading, spacing: 18) {
-                Text(s.text).font(.body.weight(.medium))
-                if !s.topics.isEmpty {
-                    Text("Key Points").font(.title3.weight(.semibold))
-                    ForEach(s.topics, id: \.self) { t in
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(t.title).font(.headline)
-                            Text(t.lead).foregroundStyle(.secondary)
-                            ForEach(t.points, id: \.self) { p in
-                                HStack(alignment: .firstTextBaseline, spacing: 8) { Text("•").foregroundStyle(.tertiary); Text(p) }
-                            }
-                        }
-                    }
-                }
-                if let suggestions = s.suggestions {
-                    PhoneSuggestedTasks(callID: call.id, suggestions: suggestions)
-                    let others = s.actionItems.filter { !Summary.ownNames.contains($0.name) }
-                    if !others.isEmpty {
-                        Text("Others' Action Items").font(.title3.weight(.semibold))
-                        ForEach(others, id: \.self) { o in
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(o.name).font(.headline)
-                                ForEach(o.items, id: \.self) { item in
-                                    HStack(alignment: .firstTextBaseline, spacing: 8) { Text("•").foregroundStyle(.tertiary); Text(item) }
-                                }
-                            }
-                        }
-                    }
-                } else if !s.actionItems.isEmpty {
-                    Text("Action Items").font(.title3.weight(.semibold))
-                    ForEach(s.actionItems, id: \.self) { o in
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(o.name).font(.headline)
-                            ForEach(o.items, id: \.self) { item in
-                                let line = Summary.ownNames.contains(o.name) ? item : "\(item) (\(o.name))"
-                                let added = model.tasks.contains { $0.callID == call.id && $0.text == line }
-                                Button {
-                                    if !added { model.addTask(line, callID: call.id, projectID: call.projectID) }
-                                } label: {
-                                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                        Image(systemName: added ? "checkmark.circle.fill" : "plus.circle")
-                                            .foregroundStyle(added ? Color.green : Color.accentColor)
-                                        Text(item).foregroundStyle(added ? .secondary : .primary).multilineTextAlignment(.leading)
-                                    }
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                }
+        let overview = TranscriptText.voiceOverview(segments)
+        let finding = model.findingSpeakers.contains(call.id)
+        if finding {
+            HStack(spacing: 8) {
+                ProgressView()
+                Text("Telling the voices apart… a minute or two for an hour. Keep Mochi open.")
+                    .font(.footnote).foregroundStyle(.secondary)
             }
-            .textSelection(.enabled)
+            .padding(.vertical, 4)
+        } else if overview.isEmpty {
+            if model.hasAudio(call.id) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("One microphone, so everyone is in one block.", systemImage: "mic")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Button { model.findSpeakers(call.id) } label: {
+                        Label("Tell the Voices Apart", systemImage: "person.2.wave.2")
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            } else {
+                Label("One microphone, so no speaker split. The audio is on the device that recorded it.", systemImage: "mic")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
         } else {
-            Text(model.processing.contains(call.id) ? "The summary is written once the transcript is ready."
-                 : "No summary yet. Your Mac writes it after the call.")
-                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Who's speaking?").font(.headline)
+                    Spacer()
+                    Text("\(overview.count) voices").font(.footnote).foregroundStyle(.secondary)
+                }
+                ForEach(overview) { v in row(v, voices: TranscriptText.voiceCount(segments)) }
+                Text("Names sync to your Mac. This iPhone remembers the voices for your next recordings.")
+                    .font(.caption).foregroundStyle(.tertiary)
+            }
+            .padding(14)
+            .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 14))
+            .alert("Who is this?", isPresented: Binding(get: { typing != nil }, set: { if !$0 { typing = nil } })) {
+                TextField("Name", text: $typed).textInputAutocapitalization(.words)
+                Button("Save") {
+                    if let id = typing { model.nameSpeaker(call.id, id, typed) }
+                    typing = nil
+                }
+                Button("Cancel", role: .cancel) { typing = nil }
+            }
+            .onDisappear { model.stopSample() }
+        }
+    }
+
+    @ViewBuilder private func row(_ v: TranscriptText.VoiceOverview, voices: Int) -> some View {
+        let playing = model.playingSample == "\(call.id)/\(v.speakerID)"
+        let label = v.speaker == .me ? "Me" : (v.name ?? "Speaker \(TranscriptText.speakerNumber(v.speakerID))")
+        let guess = v.speaker == .them && v.name == nil ? model.guessName(call.id, v.speakerID) : nil
+        HStack(alignment: .top, spacing: 12) {
+            Button {
+                // A split made on the Mac has no clip times here: play from the quoted line.
+                let own = model.speakers(call.id)?.speaker(v.speakerID)?.sampleStart
+                model.playSample(call.id, v.speakerID, at: own == nil ? v.quoteStart : nil)
+            } label: {
+                Image(systemName: playing ? "stop.fill" : "play.fill")
+                    .font(.body.weight(.semibold))
+                    .frame(width: 40, height: 40)
+                    .background(VoiceColor.of(v.speaker, v.speakerID, inPerson: true, voices: voices).opacity(0.18), in: .circle)
+                    .foregroundStyle(VoiceColor.of(v.speaker, v.speakerID, inPerson: true, voices: voices))
+                    .contentTransition(.symbolEffect(.replace))
+            }
+            .buttonStyle(.plain)
+            .disabled(!model.hasAudio(call.id))
+            .accessibilityLabel(playing ? "Stop" : "Play \(label)")
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Menu {
+                        if let guess { Button("Yes, \(guess)") { model.nameSpeaker(call.id, v.speakerID, guess) } }
+                        Button { model.nameSpeaker(call.id, v.speakerID, Voices.meName) } label: { Label("That's me", systemImage: "person.fill") }
+                        let names = model.nameSuggestions(call.id).prefix(8)
+                        if !names.isEmpty {
+                            Section("People") {
+                                ForEach(Array(names), id: \.self) { n in Button(n) { model.nameSpeaker(call.id, v.speakerID, n) } }
+                            }
+                        }
+                        Button { typed = v.name ?? ""; typing = v.speakerID } label: { Label("Type a Name…", systemImage: "keyboard") }
+                        if v.name != nil || v.speaker == .me {
+                            Button("Clear Name", role: .destructive) { model.nameSpeaker(call.id, v.speakerID, "") }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(guess.map { "\($0)?" } ?? label).fontWeight(.semibold)
+                            Image(systemName: "chevron.up.chevron.down").font(.caption2)
+                        }
+                        .foregroundStyle(VoiceColor.of(v.speaker, v.speakerID, inPerson: true, voices: voices))
+                    }
+                    Text(TranscriptText.duration(v.seconds)).font(.footnote).foregroundStyle(.secondary)
+                }
+                Text("\u{201C}\(v.quote)\u{201D}").font(.footnote).foregroundStyle(.secondary).lineLimit(2)
+            }
         }
     }
 }
@@ -416,6 +543,9 @@ struct TasksTab: View {
     @FocusState private var adding: Bool
     /// "" is all projects, "none" is tasks without one.
     @AppStorage("taskProjectFilter") private var projectFilter = ""
+    /// Off hides done tasks (nothing is deleted), like Reminders' Show Completed.
+    @AppStorage("showCompletedTasks") private var showCompleted = true
+    @State private var confirmingClear: [TaskItem] = []
 
     private func matches(_ projectID: String?) -> Bool {
         if projectFilter.isEmpty || (projectFilter != "none" && model.project(projectFilter) == nil) { return true }
@@ -470,7 +600,7 @@ struct TasksTab: View {
                         Text("Suggested from your calls. Tap + to add, swipe to dismiss.")
                     }
                 }
-                ForEach(TaskStatus.ordered) { status in
+                ForEach(TaskStatus.ordered.filter { showCompleted || $0 != .done }) { status in
                     let items = model.tasks.filter { $0.status == status && matches($0.projectID) }
                         .sorted { ($0.due ?? .distantFuture) < ($1.due ?? .distantFuture) }
                     if !items.isEmpty {
@@ -492,7 +622,15 @@ struct TasksTab: View {
                                     }
                             }
                         } header: {
-                            Label(status.title, systemImage: status.symbol).foregroundStyle(status.tint)
+                            HStack {
+                                Label(status.title, systemImage: status.symbol).foregroundStyle(status.tint)
+                                Spacer()
+                                if status == .done {
+                                    Button("Clear") { confirmingClear = items }
+                                        .font(.subheadline.weight(.semibold))
+                                        .textCase(nil)
+                                }
+                            }
                         }
                     }
                 }
@@ -508,9 +646,10 @@ struct TasksTab: View {
                             ForEach(model.projects) { p in Text(p.name).tag(p.id) }
                             Text("No Project").tag("none")
                         }
+                        Toggle("Show Completed", isOn: $showCompleted)
                     } label: {
-                        Label("Project", systemImage: projectFilter.isEmpty ? "line.3.horizontal.decrease.circle"
-                                                                            : "line.3.horizontal.decrease.circle.fill")
+                        Label("Filter", systemImage: projectFilter.isEmpty && showCompleted ? "line.3.horizontal.decrease.circle"
+                                                                                           : "line.3.horizontal.decrease.circle.fill")
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
@@ -518,6 +657,16 @@ struct TasksTab: View {
                 }
             }
             .sheet(item: $editing) { task in TaskEditor(task: task) }
+            .confirmationDialog(confirmingClear.count == 1 ? "Delete 1 completed task?" : "Delete \(confirmingClear.count) completed tasks?",
+                                isPresented: Binding(get: { !confirmingClear.isEmpty }, set: { if !$0 { confirmingClear = [] } }),
+                                titleVisibility: .visible) {
+                Button("Delete", role: .destructive) {
+                    let ids = Set(confirmingClear.map(\.id))
+                    withAnimation { model.deleteTasks(ids) }
+                }
+            } message: {
+                Text("They are deleted on all your devices. To keep them but hide them, turn off Show Completed in the filter menu.")
+            }
         }
     }
 }

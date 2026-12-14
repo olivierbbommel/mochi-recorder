@@ -65,6 +65,10 @@ final class TapRecorder {
     private var lastIO: (nanos: UInt64, frames: AVAudioFrameCount, rate: Double)?
     /// The tap's own format (its rate is not what the buffers come at), for rate switches.
     private var tapFormat: AVAudioFormat?
+    /// Serialises `setProcesses` (main thread) with `finish` (a background thread at Stop).
+    private let lifecycle = NSLock()
+    /// After `finish` the recorder never starts again: a late scan must not reopen the file.
+    private var finished = false
 
     init(out: URL) {
         self.out = out
@@ -76,6 +80,8 @@ final class TapRecorder {
     /// Starts recording these processes, or switches the running tap over to them. Throws when it
     /// could not; `tapped` then says exactly what is still being recorded (possibly nothing).
     func setProcesses(_ processes: [AudioProcess]) throws {
+        lifecycle.lock(); defer { lifecycle.unlock() }
+        guard !finished else { throw CAError(what: "tap (the recording has finished)", status: -1) }
         let ids = processes.map(\.objectID)
         guard let current = device else {
             try start(ids)
@@ -128,7 +134,7 @@ final class TapRecorder {
         desc.uuid = UUID()
         desc.name = "Mochi call tap"
         desc.isPrivate = true
-        desc.muteBehavior = .unmuted   // you still hear the call normally
+        desc.muteBehavior = .unmuted   // The owner still hears the call normally
         if #available(macOS 26.0, *) {
             // A tapped process that exits and starts again (Chrome's audio helper does) comes back
             // into the tap by bundle ID, on top of the re-scan below.
@@ -174,6 +180,9 @@ final class TapRecorder {
         var dev = dev
         let avFormat = dev.format
         do {
+            // A file that was opened and closed again belongs to a finished recording: never
+            // reopen it (that would overwrite the call's track).
+            if file == nil, fileFormat != nil { throw CAError(what: "reopen a closed recording", status: -1) }
             if file == nil {
                 let settings: [String: Any] = [
                     AVFormatIDKey: kAudioFormatLinearPCM,
@@ -202,7 +211,7 @@ final class TapRecorder {
                 // A headset that changes profile (call mode on or off) stops its IO for 0.2 to 0.7 s:
                 // that time is silence in the file, so it stays as long as the call (and in step with
                 // the mic file). Measured on AirPods Pro, 22 Oct 2026.
-                if valid, let last = self.lastIO, nanos > last.nanos {
+                if valid, let last = self.lastIO, nanos > last.nanos, last.rate > 0 {
                     let pause = Double(nanos - last.nanos) / 1e9 - Double(last.frames) / last.rate
                     if pause > TapRecorder.pauseToFill { self.writeSilence(seconds: pause, to: file, why: "while the device paused") }
                 }
@@ -249,17 +258,16 @@ final class TapRecorder {
     /// On `queue`: `seconds` of silence at the file's rate.
     private func writeSilence(seconds: Double, to file: AVAudioFile, why: String) {
         guard let target = fileFormat, framesWritten > 0 else { return }
-        let missing = AVAudioFrameCount(seconds * TapRecorder.fileRate)
-        guard missing > 0, let silence = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: missing) else { return }
-        silence.frameLength = missing   // zero-filled
-        try? file.write(from: silence)
-        framesWritten += AVAudioFramePosition(missing)
-        log(String(format: "filled %.2f s with silence %@", seconds, why))
+        let written = SilenceFill.write(seconds: seconds, rate: TapRecorder.fileRate, format: target, to: file)
+        guard written > 0 else { return }
+        framesWritten += AVAudioFramePosition(written)
+        log(String(format: "filled %.2f s with silence %@%@", Double(written) / TapRecorder.fileRate, why,
+                   SilenceFill.capped(seconds) ? String(format: " (the gap was %.0f s; capped)", seconds) : ""))
     }
 
     /// A copy of the tap's format at the rate the IO buffers really come in.
     static func atRate(_ format: AVAudioFormat, _ rate: Double?) -> AVAudioFormat {
-        guard let rate, rate > 0, rate != format.sampleRate,
+        guard let rate, rate.isFinite, rate > 0, rate != format.sampleRate,
               let real = AVAudioFormat(commonFormat: format.commonFormat, sampleRate: rate,
                                        channels: format.channelCount, interleaved: format.isInterleaved)
         else { return format }
@@ -274,14 +282,14 @@ final class TapRecorder {
         if let target = fileFormat, format.sampleRate != target.sampleRate {
             converter = AVAudioConverter(from: format, to: target)
         }
-        log("call audio arrives at \(Int(format.sampleRate)) Hz\(converter != nil ? ", converted to \(Int(TapRecorder.fileRate)) Hz" : "")")
+        log("call audio arrives at \(hz(format.sampleRate)) Hz\(converter != nil ? ", converted to \(hz(TapRecorder.fileRate)) Hz" : "")")
     }
 
     /// On `queue`. `buffer` in the file's format: converted when the IO rate differs.
     private func toFile(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
         guard let converter else { return buffer }
         let ratio = converter.outputFormat.sampleRate / converter.inputFormat.sampleRate
-        let capacity = AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up)) + 32
+        guard let capacity = SilenceFill.frames(Double(buffer.frameLength) * ratio, extra: 32) else { return nil }
         guard let output = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: capacity) else { return nil }
         var given = false
         var error: NSError?
@@ -298,17 +306,19 @@ final class TapRecorder {
     /// On `queue`.
     private func write(_ buffer: AVAudioPCMBuffer, to file: AVAudioFile, format: AVAudioFormat) {
         if paused { lastBuffer = Date(); return }
+        guard format.sampleRate > 0, format.sampleRate.isFinite else { return }   // nothing sane to write
         let now = Date()
         if fillGap, let last = lastBuffer, let target = fileFormat {
             fillGap = false
-            let rate = TapRecorder.fileRate
-            let missing = AVAudioFrameCount(max(0, now.timeIntervalSince(last) - Double(buffer.frameLength) / format.sampleRate)
-                                            * rate)
-            if missing > 0, let silence = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: missing) {
-                silence.frameLength = missing   // zero-filled
-                try? file.write(from: silence)
-                framesWritten += AVAudioFramePosition(missing)
-                log(String(format: "filled a %.2f s gap with silence while the tap was rebuilt", Double(missing) / rate))
+            // Never trust this gap: on 16 Nov 2026 it was 47 hours (a tap re-armed long after the
+            // call) and the frame count overflowed UInt32 and crashed Mochi. SilenceFill clamps it.
+            let gap = now.timeIntervalSince(last) - Double(buffer.frameLength) / format.sampleRate
+            let written = SilenceFill.write(seconds: gap, rate: TapRecorder.fileRate, format: target, to: file)
+            if written > 0 {
+                framesWritten += AVAudioFramePosition(written)
+                log(String(format: "filled a %.2f s gap with silence while the tap was rebuilt%@",
+                           Double(written) / TapRecorder.fileRate,
+                           SilenceFill.capped(gap) ? String(format: " (the gap was %.0f s; capped)", gap) : ""))
             }
         }
         lastBuffer = now
@@ -375,6 +385,8 @@ final class TapRecorder {
     }
 
     func finish() -> (seconds: Double, peak: Float) {
+        lifecycle.lock(); defer { lifecycle.unlock() }
+        finished = true
         device?.destroy()
         let rate = TapRecorder.fileRate
         device = nil

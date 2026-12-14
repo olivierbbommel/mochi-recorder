@@ -1,9 +1,10 @@
 import Foundation
 import MochiKit
 import Security
+import os
 
-/// Keeps a text-only copy of calls, summaries, tasks, projects and upcoming meetings in your own
-/// Supabase project (MochiConfig), so Claude (through the mochi-mcp connector) can read them and add
+/// Keeps a text-only copy of calls, summaries, tasks, projects and upcoming meetings in the owner's
+/// Supabase project (MochiServer), so Claude (through the mochi-mcp connector) can read them and add
 /// tasks. Audio never leaves the Mac. Tasks sync both ways: the newer change wins.
 ///
 /// Off when the sync token is missing from the Keychain (service "mochi", account
@@ -49,7 +50,7 @@ final class CloudSync {
     /// Never for demo or test data (MOCHI_ROOT set): on 1 Nov 2026 a screenshot run pushed demo
     /// calls and tasks into the real sync.
     var enabled: Bool {
-        !Self.isDemoRun && MochiConfig.cloudConfigured && (UserDefaults.standard.object(forKey: "cloudSync") as? Bool ?? true)
+        !Self.isDemoRun && (UserDefaults.standard.object(forKey: "cloudSync") as? Bool ?? true)
             && (signedInEmail != nil || Self.token() != nil)
     }
 
@@ -61,7 +62,7 @@ final class CloudSync {
     }
 
     /// The connector address for claude.ai > Settings > Connectors (no secret in it).
-    static var connectorURL: String? { MochiConfig.function("mochi-mcp")?.absoluteString }
+    static var connectorURL: String { MochiServer.function("mochi-mcp")?.absoluteString ?? "" }
 
     /// The value for the connector's x-api-key request header. It is the key, so it is only ever
     /// copied to the clipboard, never shown.
@@ -113,12 +114,41 @@ final class CloudSync {
         return true
     }
 
+    /// Signing in is all a new Mac needs: the Claude key and the connector key come with the
+    /// account (mochi-api "keys", kept server side where no client can read the table). A key
+    /// already on this Mac is kept; a Mac that has the Claude key and finds none in the account
+    /// stores it there, so the next Mac or a reinstall gets it. Quiet on failure: retried at the
+    /// next launch or sign-in.
+    func syncAccountKeys() async {
+        guard !Self.isDemoRun, signedInEmail != nil || Self.token() != nil,
+              let json = try? await MochiAPI.call(["action": "keys"], legacyToken: Self.token()) else { return }
+        let keys = json["keys"] as? [String: String] ?? [:]
+        if let mcp = keys["MOCHI_MCP_TOKEN"], !mcp.isEmpty, Self.token(account: "MOCHI_MCP_TOKEN") != mcp {
+            Self.saveToken(mcp, account: "MOCHI_MCP_TOKEN")
+        }
+        if let local = Summarizer.apiKey() {
+            if keys["ANTHROPIC_API_KEY"] == nil { await saveClaudeKey(local) }
+        } else if let cloud = keys["ANTHROPIC_API_KEY"], !cloud.isEmpty {
+            Summarizer.saveKey(cloud)
+        }
+        NotificationCenter.default.post(name: .accountChanged, object: nil)
+    }
+
+    /// Keeps a Claude key typed in Settings with the account, for the other Macs.
+    func saveClaudeKey(_ key: String) async {
+        guard !Self.isDemoRun, signedInEmail != nil || Self.token() != nil else { return }
+        _ = try? await MochiAPI.call(["action": "save_key", "name": "ANTHROPIC_API_KEY", "value": key],
+                                     legacyToken: Self.token())
+    }
+
     /// When the last push that reached the cloud was put together. Calls changed after it are
     /// pushed at launch; older ones are already there. Missing (first run of this build): all.
     private static let pushedKey = "cloudPushedAt"
 
     /// At launch: push what changed since the last push, then pull every minute.
     func start() {
+        Logger(subsystem: "com.example.mochi", category: "sync").notice(
+            "sync start: enabled=\(self.enabled, privacy: .public) signedIn=\(self.signedInEmail != nil, privacy: .public) token=\(Self.token() != nil, privacy: .public) server=\(MochiServer.isConfigured, privacy: .public)")
         guard enabled else { return }
         // Calls recorded before calls synced between Macs: they are from this Mac if their audio is here.
         let model = AppModel.shared
@@ -143,8 +173,10 @@ final class CloudSync {
     }
 
     static var summarisesForPhone: Bool {
+        // Unless the summarisePhoneCalls default says otherwise: the owner's Mac mini does it (his MacBook does not, so notes
+        // are not written twice); anyone else's Mac does, since most people have one Mac.
         UserDefaults.standard.object(forKey: "summarisePhoneCalls") as? Bool
-            ?? AppModel.deviceName.localizedCaseInsensitiveContains("mini")
+            ?? (MochiServer.isLegacyOwner ? AppModel.deviceName.localizedCaseInsensitiveContains("mini") : true)
     }
 
     func meetingChanged(_ id: String) { pendingMeetings.insert(id); schedule() }
@@ -193,10 +225,17 @@ final class CloudSync {
         let model = AppModel.shared
         // Changes made after this moment are not in this push, so they stay newer than the mark.
         let builtAt = Date()
+        // Taken now and cleared now: a change made while the push is in flight sets its flag again
+        // and goes out with the next round, instead of being wiped when this push returns.
+        let sendTasks = pushTasks, sendProjects = pushProjects, sendEvents = pushEvents
+        pushTasks = false
+        pushProjects = false
+        pushEvents = false
+        var pushed = false
         do {
             var push: [String: Any] = ["action": "push"]
             // Projects first: meetings and tasks point at them.
-            if pushProjects || pushTasks || !pendingMeetings.isEmpty {
+            if sendProjects || sendTasks || !pendingMeetings.isEmpty {
                 // Each project's own edit time: the cloud keeps the newer edit, so the other Mac's
                 // changes (a note, a new name) are not overwritten by this Mac's older copy.
                 push["projects"] = model.projects.enumerated().map { i, p in
@@ -207,18 +246,16 @@ final class CloudSync {
             let meetingIDs = pendingMeetings
             push["meetings"] = meetingIDs.compactMap { id in model.call(id).map { meetingRow($0) } } + meetingTombstones
             let sentMeetingTombstones = meetingTombstones.count
-            if pushTasks { push["tasks"] = model.tasks.map(Self.row) + tombstones }
+            if sendTasks { push["tasks"] = model.tasks.map(Self.row) + tombstones }
             else if !tombstones.isEmpty { push["tasks"] = tombstones }
-            if pushEvents && model.calendar.authorized { push["events"] = model.calendar.meetings.map(Self.eventRow) }
+            if sendEvents && model.calendar.authorized { push["events"] = model.calendar.meetings.map(Self.eventRow) }
             let sentTombstones = tombstones.count
             _ = try await post(push)
+            pushed = true
             pendingMeetings.subtract(meetingIDs)
             // Every call changed before builtAt is in the cloud now, unless one is still queued
             // (it arrived while this push was in flight): then keep the old mark.
             if pendingMeetings.isEmpty { UserDefaults.standard.set(builtAt, forKey: Self.pushedKey) }
-            pushTasks = false
-            pushProjects = false
-            pushEvents = false
             tombstones.removeFirst(min(sentTombstones, tombstones.count))
             meetingTombstones.removeFirst(min(sentMeetingTombstones, meetingTombstones.count))
 
@@ -230,8 +267,36 @@ final class CloudSync {
             if let at = pulled["at"] as? String { UserDefaults.standard.set(at, forKey: "cloudPulledAt2") }
             lastSync = Date()
             lastError = nil
+            if Self.summarisesForPhone && !Self.isDemoRun { await receiveAudio() }
         } catch {
+            if !pushed {
+                // Nothing went out: it all waits for the next round.
+                pushTasks = pushTasks || sendTasks
+                pushProjects = pushProjects || sendProjects
+                pushEvents = pushEvents || sendEvents
+            }
             lastError = error.localizedDescription
+            // The only trace of a failed sync: it is retried quietly and shown nowhere in the app.
+            Logger(subsystem: "com.example.mochi", category: "sync")
+                .error("sync failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// In-person recordings the iPhone handed over: download each into its call's folder (the
+    /// hand-off copy is deleted at once), then tell its voices apart here, with the people this Mac
+    /// knows. Only the Mac that writes the iPhone's notes does this, so one Mac holds the audio.
+    private func receiveAudio() async {
+        let model = AppModel.shared
+        guard let ids = try? await AudioHandoff.waiting(legacyToken: Self.token()), !ids.isEmpty else { return }
+        for id in ids {
+            guard model.call(id) != nil else { continue }   // the call row arrives first; next round
+            let file = model.storage.folder(for: id).appendingPathComponent("them.m4a")
+            do {
+                try await AudioHandoff.receive(id, to: file, legacyToken: Self.token())
+                model.findRoomSpeakers(id)
+            } catch {
+                lastError = "In-person audio could not be fetched: \(error.localizedDescription)"
+            }
         }
     }
 
@@ -312,9 +377,23 @@ final class CloudSync {
         if changed { model.reloadFromSync() }
         // Calls recorded on the iPhone have no Claude key there: one Mac writes their summary.
         // The Mac mini does it by default (it is always on); Settings can turn it on elsewhere.
-        if Self.summarisesForPhone, model.summariesOn, Summarizer.apiKey() != nil {
+        // On the subscription only when the last check said Claude Code is signed in: a backlog
+        // of iPhone calls must not queue up runs that can only fail. Not ready: check again, at
+        // most every 10 minutes (the Mac mini is always on), and a later sync writes them.
+        guard Self.summarisesForPhone, model.summariesOn, Summarizer.canSummarize else { return }
+        var cliReady = true
+        if Summarizer.source == .subscription {
+            let status = ClaudeCLI.lastStatus
+            cliReady = status == .signedIn || status == .working
+            if !cliReady, ClaudeCLI.lastChecked.map({ Date().timeIntervalSince($0) > 600 }) ?? true {
+                Task { _ = await ClaudeCLI.signInStatus() }
+            }
+        }
+        if cliReady {
             for row in rows {
-                guard row["deleted"] as? Bool != true, let id = row["id"] as? String,
+                // A call whose notes failed is not tried again on every sync (a timed-out run
+                // would use the plan every minute): only when he presses Try Again.
+                guard row["deleted"] as? Bool != true, let id = row["id"] as? String, model.summaryErrors[id] == nil,
                       let device = row["device"] as? String, device.localizedCaseInsensitiveContains("iPhone"),
                       row["summary"] == nil || row["summary"] is NSNull,
                       !model.storage.transcript(for: id).isEmpty, model.summary(id) == nil else { continue }
@@ -341,6 +420,9 @@ final class CloudSync {
             "transcript_text": TranscriptText.copyText(call: call, segments: segments),
             "notes": model.storage.notes(for: call.id),
             "updated_at": Self.iso(call.updatedAt ?? call.startedAt),
+            // Every row sends every column: in a batch with a delete marker, a missing "deleted"
+            // is filled with null and Postgres rejects the whole push (9-10 Dec 2026).
+            "deleted": false,
         ]
         row["device"] = call.device ?? NSNull()
         row["app_name"] = call.appName ?? NSNull()

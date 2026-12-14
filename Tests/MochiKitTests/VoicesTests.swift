@@ -154,3 +154,93 @@ private func vec(_ axis: Int, _ mix: Float = 0, _ other: Int = 0, dims: Int = 8)
     ]
     #expect(TranscriptText.clean(segs).map(\.text) == ["Uh, sounds good."])
 }
+
+// MARK: In-person recordings (one microphone in the room)
+
+private let room = Call(id: "2026-11-09_140000", title: "Meeting, 14:00",
+                        startedAt: ISO8601DateFormatter().date(from: "2026-11-09T06:00:00Z")!,
+                        duration: 30 * 60, appName: "In person")
+
+@Test func namingARoomVoiceMeMakesItsLinesMine() {
+    let segs = [
+        Segment(speaker: .them, start: 0, end: 4, text: "Shall we start with the kiosk?", speakerID: "s1"),
+        Segment(speaker: .them, start: 4, end: 9, text: "Yes, the touch wall first.", speakerID: "s2"),
+        Segment(speaker: .them, start: 9, end: 12, text: "Then the graphics.", speakerID: "s1"),
+    ]
+    let mine = Voices.rename(segs, speakerID: "s1", to: "me")
+    #expect(mine.filter { $0.speaker == .me }.count == 2)
+    #expect(mine.allSatisfy { $0.speakerID != nil })
+    #expect(mine[1].speaker == .them)
+    #expect(TranscriptText.label(TranscriptText.turns(mine)[0], call: room, voices: TranscriptText.voiceCount(mine)) == "Me")
+    // The one voice left is still "Speaker 2" in a room, never the whole other side.
+    #expect(TranscriptText.label(TranscriptText.turns(mine)[1], call: room, voices: TranscriptText.voiceCount(mine)) == "Speaker 2")
+    // A correction gives the lines back to the room under the new name.
+    let back = Voices.rename(mine, speakerID: "s1", to: "Mara Quell")
+    #expect(back.filter { $0.speakerID == "s1" }.allSatisfy { $0.speaker == .them && $0.name == "Mara Quell" })
+}
+
+@Test func renamingOnACallLeavesMyOwnTrackAlone() {
+    let segs = [
+        Segment(speaker: .me, start: 0, end: 2, text: "Hi."),
+        Segment(speaker: .them, start: 2, end: 5, text: "Hello there.", speakerID: "s1"),
+    ]
+    let named = Voices.rename(segs, speakerID: "s1", to: "Lena Brook")
+    #expect(named[0].speaker == .me && named[0].name == nil)
+    #expect(named[1].name == "Lena Brook")
+}
+
+@Test func roomRecordingReadsAsParagraphsUntilTheVoicesAreToldApart() {
+    let plain = [
+        Segment(speaker: .them, start: 0, end: 3, text: "First thought."),
+        Segment(speaker: .them, start: 3.5, end: 6, text: "Still the same paragraph."),
+    ]
+    #expect(TranscriptText.readsAsParagraphs(room, plain))
+    #expect(TranscriptText.shownTurns(call: room, segments: plain).count == 1)
+    let split = [
+        Segment(speaker: .them, start: 0, end: 3, text: "First thought.", speakerID: "s1"),
+        Segment(speaker: .them, start: 3.5, end: 6, text: "Another voice answers.", speakerID: "s2", name: "Tomas Vell"),
+    ]
+    #expect(!TranscriptText.readsAsParagraphs(room, split))
+    let text = TranscriptText.copyText(call: room, segments: split)
+    #expect(text.contains("In person, recorded on iPhone"))
+    #expect(text.contains("Speaker 1: First thought."))
+    #expect(text.contains("Tomas Vell: Another voice answers."))
+    #expect(TranscriptText.timedText(call: room, segments: split).contains("[00:00:03] Tomas Vell: Another voice answers."))
+}
+
+@Test func voiceOverviewPicksAReadableQuotePerVoice() {
+    let segs = [
+        Segment(speaker: .them, start: 0, end: 2, text: "Yeah.", speakerID: "s2"),
+        Segment(speaker: .them, start: 2, end: 9, text: "I think the touch wall is the thing kids will remember most from the visit.", speakerID: "s2"),
+        Segment(speaker: .me, start: 9, end: 11, text: "Agreed, graphics first then.", speakerID: "s1"),
+    ]
+    let overview = TranscriptText.voiceOverview(segs)
+    #expect(overview.map(\.speakerID) == ["s1", "s2"])
+    #expect(overview[0].speaker == .me)
+    #expect(overview[1].quote.hasPrefix("I think the touch wall"))
+    #expect(overview[1].quoteStart == 2)
+    #expect(overview[1].seconds == 9)
+}
+
+@Test func voiceQuoteDropsAStrayFullStopFromTheCut() {
+    let segs = [Segment(speaker: .them, start: 0, end: 6, text: ". Well just all the backend stuff is working, which is nice.", speakerID: "s3")]
+    #expect(TranscriptText.voiceOverview(segs)[0].quote.hasPrefix("Well just all the backend"))
+}
+
+@Test func macAdoptsTheIPhonesSplitAndKeepsItsVoiceNumbers() {
+    let segs = [
+        Segment(speaker: .them, start: 0, end: 10, text: "Kiosk first.", speakerID: "s1"),
+        Segment(speaker: .me, start: 10, end: 14, text: "Agreed.", speakerID: "s2"),
+        Segment(speaker: .them, start: 14, end: 30, text: "Then the long point about graphics.", speakerID: "s1"),
+    ]
+    // The Mac's own pass numbers the voices the other way round.
+    let spans = [VoiceSpan(speakerID: "s2", start: 0, end: 9.5), VoiceSpan(speakerID: "s1", start: 10, end: 14),
+                 VoiceSpan(speakerID: "s2", start: 14.5, end: 30)]
+    let found = [CallSpeaker(id: "s1", seconds: 4, voiceprint: vec(1)), CallSpeaker(id: "s2", seconds: 25, voiceprint: vec(2))]
+    let adopted = Voices.adopt(segs, spans: spans, found: found)
+    #expect(adopted.map(\.id) == ["s1", "s2"])
+    #expect(adopted[0].voiceprint == vec(2))
+    #expect(adopted[1].voiceprint == vec(1))
+    #expect(adopted[0].seconds == 26)
+    #expect(adopted[0].sampleStart == 19.5 && adopted[0].sampleEnd == 24.5)
+}

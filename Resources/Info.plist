@@ -11,7 +11,7 @@
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
-	<string>__BUNDLE_ID__</string>
+	<string>com.example.mochi</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
@@ -24,10 +24,6 @@
 	<string>__BUILD__</string>
 	<key>MochiCommit</key>
 	<string>__COMMIT__</string>
-	<key>MochiSupabaseURL</key>
-	<string>__SUPABASE_URL__</string>
-	<key>MochiSupabaseKey</key>
-	<string>__SUPABASE_KEY__</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -42,9 +38,11 @@
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.productivity</string>
 	<key>LSMinimumSystemVersion</key>
-	<string>27.0</string>
+	<string>26.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>The Mochi contributors</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Mochi records your side of a call.</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>

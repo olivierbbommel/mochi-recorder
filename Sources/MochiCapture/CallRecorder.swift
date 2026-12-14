@@ -98,6 +98,13 @@ public final class CallRecorder {
     private var scanner: Scanner?
     private var timers: [DispatchSourceTimer] = []
     private var listener: AudioObjectPropertyListenerBlock?
+    /// Set once by `stop()` (which runs off the main thread). After it nothing may scan, attach or
+    /// reopen a device: until build 258 a process-list notice that outlived Stop kept the scanner
+    /// alive, and when the call app restarted it re-armed the tap into the finished call's folder
+    /// (4 days of Chrome audio after the 3 Nov call; the 16 Nov crash after the 13 Nov call).
+    private let stopLock = NSLock()
+    private var stoppedFlag = false
+    private var isStopped: Bool { stopLock.lock(); defer { stopLock.unlock() }; return stoppedFlag }
 
     /// `app` nil: follow the first known call app that captures audio during the recording.
     public init(folder: URL, app: CallApp?) {
@@ -119,13 +126,16 @@ public final class CallRecorder {
         guard mic.running else { throw CAError(what: "open the microphone", status: -1) }
         attachIfNeeded()
         var listAddr = address(kAudioHardwarePropertyProcessObjectList)
-        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.scanner?.scan() }
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self, !self.isStopped else { return }
+            self.scanner?.scan()
+        }
         AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &listAddr, .main, block)
         listener = block
         let t = DispatchSource.makeTimerSource(queue: .main)
         t.schedule(deadline: .now() + 1, repeating: 1)
         t.setEventHandler { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isStopped else { return }
             self.attachIfNeeded()
             self.scanner?.scan()
             self.followMic()
@@ -198,11 +208,13 @@ public final class CallRecorder {
 
     /// Main thread. Finalises both WAV files.
     public func stop() -> Result {
+        stopLock.lock(); stoppedFlag = true; stopLock.unlock()
         timers.forEach { $0.cancel() }
         timers = []
         if let listener {
             var listAddr = address(kAudioHardwarePropertyProcessObjectList)
-            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &listAddr, .main, listener)
+            let status = AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &listAddr, .main, listener)
+            if status != noErr { log("could not remove the process-list listener (OSStatus \(status)); it is ignored from now on") }
         }
         listener = nil
         let t = them.finish()

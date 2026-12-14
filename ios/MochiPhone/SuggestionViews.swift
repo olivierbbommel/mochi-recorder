@@ -2,7 +2,7 @@ import MochiKit
 import SwiftUI
 import UIKit
 
-// Suggested tasks on the iPhone: the same review as on the Mac. Nothing is added until you tap +.
+// Suggested tasks on the iPhone: the same review as on the Mac. Nothing is added until he taps +.
 
 struct PhoneSuggestionRow: View {
     @Environment(PhoneModel.self) private var model

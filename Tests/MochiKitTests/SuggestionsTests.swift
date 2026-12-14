@@ -125,7 +125,7 @@ private var utc: Calendar {
     #expect(text.contains("- Garden Planner\n"))
     #expect(text.contains("id \(open.id.uuidString.lowercased()) [blocked] Call the printer (project: Harbor Studio) (due 2026-11-10) (waiting on: Waiting on Leo)"))
     #expect(!text.contains("[done]"))
-    #expect(text.contains("\"Plan the beds\": they put it in Garden Planner, not Harbor Studio"))
+    #expect(text.contains("\"Plan the beds\": he put it in Garden Planner, not Harbor Studio"))
 }
 
 @Test func summaryKeepsSuggestionsThroughJSONAndReadsOldFiles() throws {

@@ -3,4 +3,4 @@ build/
 .swiftpm/
 *.wav
 .DS_Store
-mochi.env
+release-share.key

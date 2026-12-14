@@ -28,6 +28,19 @@ if args.first == "--distance", args.count == 3 {
     print(String(format: "distance %.3f (sure <= %.2f, maybe <= %.2f)", d, Voices.sureDistance, Voices.maybeDistance))
     exit(0)
 }
+if args.first == "--embed-spans", args.count == 4 {
+    // Voiceprints of given spans (seconds) of one file: calibrating live voice labels.
+    // spans.json is [[start, end], ...]; writes [[Float]] (normalised) to out.json.
+    let samples = try Transcriber.samples(of: URL(fileURLWithPath: args[1]))
+    let raw = try JSONDecoder().decode([[Double]].self, from: Data(contentsOf: URL(fileURLWithPath: args[2])))
+    let spans = raw.map { $0[0]..<$0[1] }
+    let start = now0()
+    let prints = try await LiveVoiceTagger.embed(samples: samples, spans: spans)
+    print(String(format: "%d spans embedded in %.1fs", prints.count, now0() - start))
+    try JSONEncoder().encode(prints).write(to: URL(fileURLWithPath: args[3]))
+    exit(0)
+}
+func now0() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }
 var refine: LanguageMode?
 if let i = args.firstIndex(of: "--refine") {
     guard i + 1 < args.count, let m = LanguageMode(rawValue: args[i + 1]) else {
@@ -55,7 +68,14 @@ if live {
     let samples = try AudioConverter(sampleRate: 48_000).resampleAudioFile(url)
     let seconds = Double(samples.count) / 48_000
     let start = now()
-    let lt = LiveTranscriber { s in print(String(format: "+%5.1fs ", now() - start) + line(s)) }
+    // With them, the other side's lines are told apart by voice and named from ~/Mochi/voices.json.
+    let known: [Voice]? = speaker == .them
+        ? ((try? Data(contentsOf: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Mochi/voices.json")))
+            .flatMap { data -> [Voice]? in let d = JSONDecoder(); d.dateDecodingStrategy = .iso8601; return try? d.decode([Voice].self, from: data) } ?? [])
+        : nil
+    let lt = LiveTranscriber(knownVoices: known,
+                             onNames: { names in print("names: \(names)") },
+                             onSegment: { s in print(String(format: "+%5.1fs ", now() - start) + line(s) + " [\(s.speakerID ?? "-") \(s.name ?? "")]") })
     let chunk = 480
     var i = 0
     while i < samples.count {

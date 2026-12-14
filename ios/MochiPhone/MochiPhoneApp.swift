@@ -182,10 +182,13 @@ struct RecordAccessory: View {
 /// One email, a link, no password.
 struct SignInView: View {
     @Environment(PhoneModel.self) private var model
-    @State private var email = ""
+    @State private var email = MochiServer.ownerEmail
     @State private var sent = false
     @State private var error: String?
     @State private var sending = false
+    @State private var server = MochiServer.current
+    @State private var askServer = false
+    @State private var serverCode = ""
 
     var body: some View {
         VStack(spacing: 18) {
@@ -196,7 +199,17 @@ struct SignInView: View {
             Text("Mochi").font(.largeTitle.bold())
             Text("Your calls, transcripts, summaries and tasks, the same on your Macs and this iPhone.")
                 .multilineTextAlignment(.center).foregroundStyle(.secondary)
-            if sent {
+            if server == nil {
+                // A new owner sets their server up on their Mac; the iPhone takes its code.
+                Text("Set up Mochi on your Mac first. Then copy the server code there (Settings, Account) and paste it here.")
+                    .font(.subheadline).multilineTextAlignment(.center).foregroundStyle(.secondary)
+                Button {
+                    askServer = true
+                } label: {
+                    Text("Paste Server Code").frame(maxWidth: .infinity).padding(.vertical, 6)
+                }
+                .buttonStyle(.borderedProminent)
+            } else if sent {
                 VStack(spacing: 8) {
                     Image(systemName: "envelope.badge").font(.largeTitle).foregroundStyle(Color.accentColor)
                     Text("Check your email").font(.headline)
@@ -225,7 +238,29 @@ struct SignInView: View {
             if let error { Text(error).font(.footnote).foregroundStyle(.orange).multilineTextAlignment(.center) }
             Spacer()
             Text("No password. Only your account can sign in.").font(.footnote).foregroundStyle(.tertiary)
+            // Someone with their own Mochi (their own Supabase project) pastes its server code once.
+            if let server {
+                Button("Server: \(URL(string: server.url)?.host ?? server.url). Remove") {
+                    Task { await model.useServer(nil); self.server = nil; email = ""; sent = false }
+                }
+                .font(.footnote)
+            }
         }
         .padding(28)
+        .alert("Server code", isPresented: $askServer) {
+            TextField("mochi-server:…", text: $serverCode)
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+            Button("Connect") {
+                if let setup = MochiServer.parse(serverCode) {
+                    Task { await model.useServer(setup); server = setup; email = setup.email; error = nil; sent = false }
+                } else {
+                    error = "That is not a server code. It starts with mochi-server:"
+                }
+                serverCode = ""
+            }
+            Button("Cancel", role: .cancel) { serverCode = "" }
+        } message: {
+            Text("From Mochi on your Mac: Settings, Account, Copy Server Code.")
+        }
     }
 }

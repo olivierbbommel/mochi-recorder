@@ -1,5 +1,5 @@
 // mochi-mcp: a remote MCP server (Streamable HTTP, stateless JSON responses) so Claude can read
-// the owner's meetings and transcripts and manage their tasks.
+// the user's meetings and transcripts and manage their tasks.
 // Auth: header "x-api-key: <MOCHI_MCP_TOKEN>" (claude.ai: custom connector, No sign-in, request
 // header x-api-key; claude.ai keeps "authorization" for its own OAuth). "Authorization: Bearer" works
 // too. Anything else gets a 401 and no data.
@@ -35,7 +35,7 @@ function summaryMarkdown(s: any): string {
 const tools = [
   {
     name: "list_upcoming_meetings",
-    description: "The owner's upcoming calls from their Mac calendar (meetings with a Zoom, Meet, FaceTime or Teams link).",
+    description: "The user's upcoming calls from their Mac calendar (meetings with a Zoom, Meet, FaceTime or Teams link).",
     inputSchema: { type: "object", properties: { days: { type: "number", description: "How many days ahead, default 7" } } },
     run: async (a: Args) => {
       const until = new Date(Date.now() + num(a.days, 7) * 86_400_000).toISOString();
@@ -51,7 +51,7 @@ const tools = [
     inputSchema: {
       type: "object",
       properties: {
-        project: { type: "string", description: "Project name, e.g. Work" },
+        project: { type: "string", description: "Project name, e.g. Northwind" },
         since: { type: "string", description: "ISO date, only meetings after it" },
         limit: { type: "number", description: "Default 20" },
       },
@@ -68,7 +68,7 @@ const tools = [
   },
   {
     name: "get_transcript",
-    description: "The full transcript of one meeting (Me = the owner), plus its summary and notes.",
+    description: "The full transcript of one meeting (Me = the user), plus its summary and notes.",
     inputSchema: { type: "object", required: ["meeting_id"], properties: { meeting_id: { type: "string" } } },
     run: async (a: Args) => {
       const { data, error } = await db.from("meetings").select("id, title, started_at, transcript_text, summary, notes").eq("deleted", false).eq("id", str(a.meeting_id)).single();
@@ -90,7 +90,7 @@ const tools = [
   },
   {
     name: "list_projects",
-    description: "The owner's projects (tags for meetings and tasks).",
+    description: "The user's projects (tags for meetings and tasks).",
     inputSchema: { type: "object", properties: {} },
     run: async () => {
       const { data, error } = await db.from("projects").select("id, name, note").order("sort");
@@ -100,7 +100,7 @@ const tools = [
   },
   {
     name: "list_tasks",
-    description: "The owner's tasks in Mochi. Status is todo, in-progress, blocked or done; open tasks by default.",
+    description: "The user's tasks in Mochi. Status is todo, in-progress, blocked or done; open tasks by default.",
     inputSchema: {
       type: "object",
       properties: {
@@ -122,12 +122,12 @@ const tools = [
   },
   {
     name: "create_task",
-    description: "Add a task to the owner's Mochi task list. It appears in the Mochi app on their Mac.",
+    description: "Add a task to the user's Mochi task list. It appears in the Mochi app on their Mac.",
     inputSchema: {
       type: "object",
       required: ["text"],
       properties: {
-        text: { type: "string", description: "A short title, a verb first, at most about 8 words, e.g. 'Send Dana the episode-three stills'" },
+        text: { type: "string", description: "A short title, a verb first, at most about 8 words, e.g. 'Send Lena the episode-three stills'" },
         notes: { type: "string", description: "Optional detail under the title: context, links, steps" },
         due: { type: "string", description: "YYYY-MM-DD" },
         project: { type: "string", description: "Project name" },
@@ -207,7 +207,7 @@ Deno.serve(async (req) => {
         protocolVersion: msg.params?.protocolVersion ?? "2025-06-18",
         capabilities: { tools: {} },
         serverInfo: { name: "mochi", version: "1.0.0" },
-        instructions: "Mochi is the owner's meeting recorder. Use it to read their meeting transcripts and summaries, see upcoming calls, and read or update their task list. 'Me' in transcripts is the owner.",
+        instructions: "Mochi is the user's meeting recorder. Use it to read their meeting transcripts and summaries, see upcoming calls, and read or update their task list. 'Me' in transcripts is the user.",
       });
     case "ping":
       return reply(msg.id, {});
